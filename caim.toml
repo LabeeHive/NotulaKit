@@ -1,0 +1,108 @@
+name = "notulakit"
+
+[tasks.build]
+description = "Build the package with warnings as errors"
+group = "check"
+concurrency = { group = "swiftpm", scope = "checkout" }
+run = ["swift", "build", "-Xswiftc", "-warnings-as-errors"]
+
+[tasks.test]
+description = "Run the NotulaKit tests"
+group = "check"
+concurrency = { group = "swiftpm", scope = "checkout" }
+script = "tasks/test.lua"
+[[tasks.test.args]]
+name = "filter"
+help = "a Swift Testing test or suite filter"
+
+[tasks.selftest]
+description = "Run the playground's self-test through a real window"
+group = "check"
+requires = ["app"]
+script = "tasks/selftest.lua"
+
+[tasks.build-ios]
+description = "Build the iOS example for the simulator"
+group = "check"
+concurrency = { group = "xcodebuild", scope = "checkout" }
+run = ["xcodebuild", "-project", "Examples/iOS/NotulaExample.xcodeproj", "-scheme", "NotulaExample", "-configuration", "Release", "-sdk", "iphonesimulator", "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", ".build-ios", "CODE_SIGNING_ALLOWED=NO", "build", "-quiet"]
+
+[tasks.build-ios-libraries]
+description = "Build the iOS libraries the example does not use, NotulaKitEditor and NotulaMathKit, for the simulator"
+group = "check"
+concurrency = { group = "xcodebuild", scope = "checkout" }
+run = 'for scheme in NotulaKitEditor NotulaMathKit; do xcodebuild build -scheme "$scheme" -destination "generic/platform=iOS Simulator" -derivedDataPath .build-ios CODE_SIGNING_ALLOWED=NO -quiet || exit; done'
+
+[tasks.ios-selftest]
+description = "Run the iOS example's self-test on the project's own simulator"
+group = "check"
+concurrency = { group = "simulator", scope = "machine" }
+idle = 600
+script = "tasks/ios-selftest.lua"
+
+[tasks.ui-test]
+description = "Run the iOS UI tests on the project's own simulator, erased first"
+group = "check"
+concurrency = { group = "simulator", scope = "machine" }
+idle = 600
+script = "tasks/ui-test.lua"
+[[tasks.ui-test.args]]
+name = "result-bundle"
+help = "a path for the .xcresult bundle"
+
+[tasks.format]
+description = "Format the Swift files changed against HEAD"
+group = "dev"
+script = "tasks/format.lua"
+[[tasks.format.args]]
+name = "files"
+help = "space-separated files to format instead of the changed ones"
+
+[tasks.format-check]
+description = "Lint every Swift file with swift-format, as CI's Lint job"
+group = "check"
+script = "tasks/format-check.lua"
+[[tasks.format-check.args]]
+name = "files"
+help = "space-separated files to lint instead of the whole repository"
+
+[tasks.lint]
+description = "Check every Swift file regula.toml includes with regula"
+group = "check"
+script = "tasks/lint.lua"
+[[tasks.lint.args]]
+name = "files"
+help = "space-separated files to check instead of the whole repository"
+
+[tasks.check]
+description = "Everything CI checks: format-check and lint, the macOS build, tests and self-test, and the iOS builds"
+group = "check"
+requires = ["format-check", "lint", "build", "test", "selftest", "build-ios", "build-ios-libraries"]
+run = ["true"]
+
+[tasks.app]
+description = "Build the macOS playground as build/NotulaPlayground.app"
+group = "app"
+concurrency = { group = "swiftpm", scope = "checkout" }
+script = "tasks/app.lua"
+
+[tasks.bench]
+description = "Measure the engine in a release build"
+group = "diagnose"
+concurrency = { group = "swiftpm", scope = "checkout" }
+run = ["swift", "run", "-c", "release", "NotulaBench"]
+
+[tasks.ios-bench]
+description = "Measure the iOS example by note size on the project's own simulator"
+group = "diagnose"
+concurrency = { group = "simulator", scope = "machine" }
+idle = 600
+script = "tasks/ios-bench.lua"
+[[tasks.ios-bench.args]]
+name = "sizes"
+help = "space-separated line counts"
+default = "10 30 100 300 1000 3000"
+[[tasks.ios-bench.args]]
+name = "runs"
+help = "runs per size"
+default = "5"

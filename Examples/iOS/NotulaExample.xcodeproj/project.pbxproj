@@ -1,0 +1,293 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A2000000000000000000000E /* NotulaKit in Frameworks */ = {isa = PBXBuildFile; productRef = A2000000000000000000000F /* NotulaKit */; };
+		A20000000000000000000011 /* NotulaKitUIKit in Frameworks */ = {isa = PBXBuildFile; productRef = A20000000000000000000012 /* NotulaKitUIKit */; };
+		A20000000000000000000013 /* NotulaMarkdownKit in Frameworks */ = {isa = PBXBuildFile; productRef = A20000000000000000000014 /* NotulaMarkdownKit */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A20000000000000000000001 /* NotulaExample.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NotulaExample.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A20000000000000000000021 /* NotulaExampleUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NotulaExampleUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXContainerItemProxy section */
+		A20000000000000000000028 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A2000000000000000000000A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A20000000000000000000006;
+			remoteInfo = NotulaExample;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		A20000000000000000000002 /* NotulaExample */ = {isa = PBXFileSystemSynchronizedRootGroup; path = NotulaExample; sourceTree = "<group>"; };
+		A20000000000000000000022 /* NotulaExampleUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = NotulaExampleUITests; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A20000000000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A2000000000000000000000E /* NotulaKit in Frameworks */,
+				A20000000000000000000011 /* NotulaKitUIKit in Frameworks */,
+				A20000000000000000000013 /* NotulaMarkdownKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A20000000000000000000023 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A20000000000000000000004 = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000002 /* NotulaExample */,
+				A20000000000000000000022 /* NotulaExampleUITests */,
+				A20000000000000000000005 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A20000000000000000000005 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A20000000000000000000001 /* NotulaExample.app */,
+				A20000000000000000000021 /* NotulaExampleUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A20000000000000000000006 /* NotulaExample */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A20000000000000000000007 /* Build configuration list for PBXNativeTarget "NotulaExample" */;
+			buildPhases = (
+				A20000000000000000000008 /* Sources */,
+				A20000000000000000000003 /* Frameworks */,
+				A20000000000000000000009 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A20000000000000000000002 /* NotulaExample */,
+			);
+			name = NotulaExample;
+			packageProductDependencies = (
+				A2000000000000000000000F /* NotulaKit */,
+				A20000000000000000000012 /* NotulaKitUIKit */,
+				A20000000000000000000014 /* NotulaMarkdownKit */,
+			);
+			productName = NotulaExample;
+			productReference = A20000000000000000000001 /* NotulaExample.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A20000000000000000000024 /* NotulaExampleUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A20000000000000000000025 /* Build configuration list for PBXNativeTarget "NotulaExampleUITests" */;
+			buildPhases = (
+				A20000000000000000000026 /* Sources */,
+				A20000000000000000000023 /* Frameworks */,
+				A20000000000000000000027 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A20000000000000000000029 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				A20000000000000000000022 /* NotulaExampleUITests */,
+			);
+			name = NotulaExampleUITests;
+			productName = NotulaExampleUITests;
+			productReference = A20000000000000000000021 /* NotulaExampleUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A2000000000000000000000A /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+			};
+			buildConfigurationList = A2000000000000000000000B /* Build configuration list for PBXProject "NotulaExample" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A20000000000000000000004;
+			packageReferences = (
+				A20000000000000000000010 /* XCLocalSwiftPackageReference "../.." */,
+			);
+			productRefGroup = A20000000000000000000005 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A20000000000000000000006 /* NotulaExample */,
+				A20000000000000000000024 /* NotulaExampleUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A20000000000000000000009 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A20000000000000000000027 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A20000000000000000000008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A20000000000000000000026 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A20000000000000000000029 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A20000000000000000000006 /* NotulaExample */;
+			targetProxy = A20000000000000000000028 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		A2000000000000000000000C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		A2000000000000000000000D /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = jp.labee.NotulaKit.Example;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		A2000000000000000000002A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = jp.labee.NotulaKit.ExampleUITests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = NotulaExample;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A20000000000000000000025 /* Build configuration list for PBXNativeTarget "NotulaExampleUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A2000000000000000000002A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A20000000000000000000007 /* Build configuration list for PBXNativeTarget "NotulaExample" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A2000000000000000000000D /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A2000000000000000000000B /* Build configuration list for PBXProject "NotulaExample" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A2000000000000000000000C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A20000000000000000000010 /* XCLocalSwiftPackageReference "../.." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../..";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A2000000000000000000000F /* NotulaKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = NotulaKit;
+		};
+		A20000000000000000000012 /* NotulaKitUIKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = NotulaKitUIKit;
+		};
+		A20000000000000000000014 /* NotulaMarkdownKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = NotulaMarkdownKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A2000000000000000000000A /* Project object */;
+}

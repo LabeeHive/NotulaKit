@@ -1,0 +1,9 @@
+[tools]
+jactionlint = "2.3.0"
+zizmor = "1.31.1"
+
+[settings]
+minimum_release_age = "3d"
+lockfile = true
+lockfile_platforms = ["linux-x64"]
+locked = true

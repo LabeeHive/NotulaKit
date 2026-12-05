@@ -1,0 +1,200 @@
+import AppKit
+import NotulaKit
+import NotulaMarkdownKit
+import SwiftUI
+
+package struct NoteTextViewRepresentable: NSViewRepresentable {
+  private final class EditorScrollView: NSScrollView {
+    override func layout() {
+      super.layout()
+      let width = contentView.bounds.width
+      if width > 0 { (documentView as? NoteTextView)?.widthDidChange(width) }
+    }
+  }
+
+  package final class Coordinator {
+    var onViewDetach: ((NoteTextView) -> Void)?
+  }
+
+  @Binding private var markdown: String
+  private let accessibilityLabel: String
+  private var documentID: UUID?
+  private var isReadOnly = false
+  private var attachmentProvider: (any AttachmentProviderProtocol)?
+  private var attachmentRevision = 0
+  private var attachmentAdapters: [any AttachmentSyntaxAdapterProtocol] = []
+  private var codeHighlighter: (any CodeHighlighterProtocol)?
+  private var mathRenderer: (any MathRendererProtocol)?
+  private var theme: NoteTheme?
+  private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
+  private var linkActivateHandler: ((LinkActivation) -> Bool)?
+  private var footnoteActivateHandler: ((FootnoteActivation) -> Bool)?
+  private var mathActivateHandler: ((EditorMathTarget) -> Bool)?
+  private var onRequestLinkHandler: (() -> Void)?
+  private var onViewAttach: ((NoteTextView) -> Void)?
+  private var onViewDetach: ((NoteTextView) -> Void)?
+
+  package init(markdown: Binding<String>, accessibilityLabel: String) {
+    _markdown = markdown
+    self.accessibilityLabel = accessibilityLabel
+  }
+
+  package func attachmentProvider(_ provider: (any AttachmentProviderProtocol)?) -> Self {
+    var copy = self
+    copy.attachmentProvider = provider
+    return copy
+  }
+
+  package func attachmentRevision(_ revision: Int) -> Self {
+    var copy = self
+    copy.attachmentRevision = revision
+    return copy
+  }
+
+  package func attachmentAdapters(_ adapters: [any AttachmentSyntaxAdapterProtocol]) -> Self {
+    var copy = self
+    copy.attachmentAdapters = adapters
+    return copy
+  }
+
+  package func codeHighlighter(_ highlighter: (any CodeHighlighterProtocol)?) -> Self {
+    var copy = self
+    copy.codeHighlighter = highlighter
+    return copy
+  }
+
+  package func mathRenderer(_ renderer: (any MathRendererProtocol)?) -> Self {
+    var copy = self
+    copy.mathRenderer = renderer
+    return copy
+  }
+
+  package func noteTheme(_ theme: NoteTheme?) -> Self {
+    var copy = self
+    copy.theme = theme
+    return copy
+  }
+
+  package func onAttachmentActivate(_ handler: @escaping (AttachmentReference) -> Void) -> Self {
+    var copy = self
+    copy.attachmentActivateHandler = handler
+    return copy
+  }
+
+  package func onLinkActivate(_ handler: @escaping (LinkActivation) -> Bool) -> Self {
+    var copy = self
+    copy.linkActivateHandler = handler
+    return copy
+  }
+
+  package func onFootnoteActivate(_ handler: @escaping (FootnoteActivation) -> Bool) -> Self {
+    var copy = self
+    copy.footnoteActivateHandler = handler
+    return copy
+  }
+
+  package func onMathActivate(_ handler: @escaping (EditorMathTarget) -> Bool) -> Self {
+    var copy = self
+    copy.mathActivateHandler = handler
+    return copy
+  }
+
+  package func onRequestLink(_ action: (() -> Void)?) -> Self {
+    var copy = self
+    copy.onRequestLinkHandler = action
+    return copy
+  }
+
+  package func documentID(_ id: UUID?) -> Self {
+    var copy = self
+    copy.documentID = id
+    return copy
+  }
+
+  package func isReadOnly(_ value: Bool) -> Self {
+    var copy = self
+    copy.isReadOnly = value
+    return copy
+  }
+
+  package func onViewAttach(_ handler: ((NoteTextView) -> Void)?) -> Self {
+    var copy = self
+    copy.onViewAttach = handler
+    return copy
+  }
+
+  package func onViewDetach(_ handler: ((NoteTextView) -> Void)?) -> Self {
+    var copy = self
+    copy.onViewDetach = handler
+    return copy
+  }
+
+  package func makeCoordinator() -> Coordinator {
+    Coordinator()
+  }
+
+  package func makeNSView(context: Context) -> NSScrollView {
+    let editor = NoteTextView(markdown: markdown, attachmentAdapters: attachmentAdapters)
+    editor.isExportingImmediately = true
+    if let documentID {
+      editor.bridgeDocumentID = documentID
+    }
+    configure(editor)
+    context.coordinator.onViewDetach = onViewDetach
+    onViewAttach?(editor)
+
+    let scrollView = EditorScrollView()
+    scrollView.hasVerticalScroller = true
+    scrollView.drawsBackground = false
+    scrollView.documentView = editor
+    return scrollView
+  }
+
+  package func updateNSView(_ scrollView: NSScrollView, context: Context) {
+    guard let editor = scrollView.documentView as? NoteTextView else { return }
+    let isDocumentChanged = documentID != nil && editor.bridgeDocumentID != documentID
+    if let documentID, editor.bridgeDocumentID != documentID {
+      editor.bridgeDocumentID = documentID
+    }
+    configure(editor)
+    context.coordinator.onViewDetach = onViewDetach
+    if isDocumentChanged {
+      editor.load(markdown: markdown)
+    } else {
+      editor.applyExternal(markdown: markdown)
+    }
+  }
+
+  package static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+    if let editor = scrollView.documentView as? NoteTextView {
+      coordinator.onViewDetach?(editor)
+      editor.onBridgeStateChange = nil
+      editor.onBeforePaste = nil
+      editor.onInterceptKey = nil
+      editor.onChange = nil
+      editor.onAttachmentActivate = nil
+      editor.onLinkActivate = nil
+      editor.onFootnoteActivate = nil
+      editor.onMathActivate = nil
+      editor.onRequestLink = nil
+    }
+    coordinator.onViewDetach = nil
+  }
+
+  private func configure(_ editor: NoteTextView) {
+    editor.editorAccessibilityLabel = accessibilityLabel
+    editor.isReadOnly = isReadOnly
+    editor.attachmentAdapters = attachmentAdapters
+    editor.attachmentProvider = attachmentProvider
+    editor.attachmentRevision = attachmentRevision
+    editor.codeHighlighter = codeHighlighter
+    editor.mathRenderer = mathRenderer
+    editor.customTheme = theme
+    editor.onAttachmentActivate = attachmentActivateHandler
+    editor.onLinkActivate = linkActivateHandler
+    editor.onFootnoteActivate = footnoteActivateHandler
+    editor.onMathActivate = mathActivateHandler
+    editor.onRequestLink = onRequestLinkHandler
+    editor.onChange = { [binding = $markdown] in binding.wrappedValue = $0 }
+  }
+}

@@ -1,0 +1,197 @@
+import Foundation
+import NotulaKit
+import SwiftUI
+
+#if os(macOS)
+  import NotulaKitAppKit
+#elseif os(iOS)
+  import NotulaKitUIKit
+#endif
+
+public struct NotulaMarkdownEditor: View {
+  private struct SessionIdentity: Hashable {
+    let objectID: ObjectIdentifier
+    let documentID: UUID
+  }
+
+  @Binding private var markdown: String
+  private let accessibilityLabel: String
+  private var session: NotulaEditorSession?
+  private var isReadOnly = false
+  private var attachmentProvider: (any AttachmentProviderProtocol)?
+  private var attachmentRevision = 0
+  private var attachmentAdapters: [any AttachmentSyntaxAdapterProtocol] = []
+  private var codeHighlighter: (any CodeHighlighterProtocol)?
+  private var mathRenderer: (any MathRendererProtocol)?
+  private var theme: NoteTheme?
+  private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
+  private var linkActivateHandler: ((LinkActivation) -> Bool)?
+  private var footnoteActivateHandler: ((FootnoteActivation) -> Bool)?
+  private var mathActivateHandler: ((EditorMathTarget) -> Bool)?
+  private var onRequestLinkHandler: (() -> Void)?
+
+  private var sessionIdentity: SessionIdentity? {
+    session.map { SessionIdentity(objectID: ObjectIdentifier($0), documentID: $0.documentID) }
+  }
+
+  #if os(macOS)
+    private var platformEditor: NoteTextViewRepresentable {
+      var editor = NoteTextViewRepresentable(
+        markdown: $markdown, accessibilityLabel: accessibilityLabel
+      )
+      .documentID(session?.documentID)
+      .isReadOnly(isReadOnly)
+      .onViewAttach(session.map { target in { target.attachView($0) } })
+      .onViewDetach(session.map { target in { target.detachView($0) } })
+      .attachmentProvider(attachmentProvider)
+      .attachmentRevision(attachmentRevision)
+      .attachmentAdapters(attachmentAdapters)
+      .codeHighlighter(codeHighlighter)
+      .mathRenderer(mathRenderer)
+      .noteTheme(theme)
+      if let attachmentActivateHandler {
+        editor = editor.onAttachmentActivate(attachmentActivateHandler)
+      }
+      if let linkActivateHandler {
+        editor = editor.onLinkActivate(linkActivateHandler)
+      }
+      if let footnoteActivateHandler {
+        editor = editor.onFootnoteActivate(footnoteActivateHandler)
+      }
+      if let mathActivateHandler {
+        editor = editor.onMathActivate(mathActivateHandler)
+      }
+      if let onRequestLinkHandler {
+        editor = editor.onRequestLink(onRequestLinkHandler)
+      }
+      return editor
+    }
+  #elseif os(iOS)
+    private var platformEditor: NoteEditorViewRepresentable {
+      var editor = NoteEditorViewRepresentable(
+        markdown: $markdown, accessibilityLabel: accessibilityLabel
+      )
+      .documentID(session?.documentID)
+      .isReadOnly(isReadOnly)
+      .onViewAttach(session.map { target in { target.attachView($0) } })
+      .onViewDetach(session.map { target in { target.detachView($0) } })
+      .attachmentProvider(attachmentProvider)
+      .attachmentRevision(attachmentRevision)
+      .attachmentAdapters(attachmentAdapters)
+      .codeHighlighter(codeHighlighter)
+      .mathRenderer(mathRenderer)
+      .noteTheme(theme)
+      if let attachmentActivateHandler {
+        editor = editor.onAttachmentActivate(attachmentActivateHandler)
+      }
+      if let linkActivateHandler {
+        editor = editor.onLinkActivate(linkActivateHandler)
+      }
+      if let footnoteActivateHandler {
+        editor = editor.onFootnoteActivate(footnoteActivateHandler)
+      }
+      if let mathActivateHandler {
+        editor = editor.onMathActivate(mathActivateHandler)
+      }
+      if let onRequestLinkHandler {
+        editor = editor.onRequestLink(onRequestLinkHandler)
+      }
+      return editor
+    }
+  #endif
+
+  public init(markdown: Binding<String>, accessibilityLabel: String) {
+    _markdown = markdown
+    self.accessibilityLabel = accessibilityLabel
+  }
+
+  public var body: some View {
+    platformEditor
+      .id(sessionIdentity)
+  }
+
+  public func editorSession(_ session: NotulaEditorSession?) -> Self {
+    var copy = self
+    copy.session = session
+    return copy
+  }
+
+  public func isReadOnly(_ value: Bool) -> Self {
+    var copy = self
+    copy.isReadOnly = value
+    return copy
+  }
+
+  public func attachmentProvider(_ provider: (any AttachmentProviderProtocol)?) -> Self {
+    var copy = self
+    copy.attachmentProvider = provider
+    return copy
+  }
+
+  public func attachmentRevision(_ revision: Int) -> Self {
+    var copy = self
+    copy.attachmentRevision = revision
+    return copy
+  }
+
+  public func attachmentAdapters(_ adapters: [any AttachmentSyntaxAdapterProtocol]) -> Self {
+    var copy = self
+    copy.attachmentAdapters = adapters
+    return copy
+  }
+
+  public func codeHighlighter(_ highlighter: (any CodeHighlighterProtocol)?) -> Self {
+    var copy = self
+    copy.codeHighlighter = highlighter
+    return copy
+  }
+
+  public func mathRenderer(_ renderer: (any MathRendererProtocol)?) -> Self {
+    var copy = self
+    copy.mathRenderer = renderer
+    return copy
+  }
+
+  public func noteTheme(_ theme: NoteTheme?) -> Self {
+    var copy = self
+    copy.theme = theme
+    return copy
+  }
+
+  public func onAttachmentActivate(_ handler: @escaping (AttachmentReference) -> Void) -> Self {
+    var copy = self
+    copy.attachmentActivateHandler = handler
+    return copy
+  }
+
+  public func onLinkActivate(_ handler: @escaping (LinkActivation) -> Bool) -> Self {
+    var copy = self
+    copy.linkActivateHandler = handler
+    return copy
+  }
+
+  public func onFootnoteActivate(_ handler: @escaping (FootnoteActivation) -> Bool) -> Self {
+    var copy = self
+    copy.footnoteActivateHandler = handler
+    return copy
+  }
+
+  public func onMathActivate(_ handler: @escaping (EditorMathTarget) -> Bool) -> Self {
+    var copy = self
+    copy.mathActivateHandler = handler
+    return copy
+  }
+
+  public func onRequestLink(_ action: (() -> Void)?) -> Self {
+    var copy = self
+    copy.onRequestLinkHandler = action
+    return copy
+  }
+}
+
+#Preview {
+  NotulaMarkdownEditor(
+    markdown: .constant("# NotulaKit\n\nPreview content."),
+    accessibilityLabel: "Preview"
+  )
+}

@@ -1,0 +1,9 @@
+[tools]
+"github:corrupt952/regula" = "0.3.0"
+"github:tang3cko/Caim" = "2.1.2"
+
+[settings]
+minimum_release_age = "3d"
+lockfile = true
+lockfile_platforms = ["macos-arm64"]
+locked = true

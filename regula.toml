@@ -1,0 +1,204 @@
+include = [
+  "Sources/**/*.swift",
+  "Tests/**/*.swift",
+  "Examples/**/*.swift",
+]
+exclude = ["**/.build/**", "**/.build-*/**", "build/**", "out/**"]
+pending_norms = "enable"
+lua = [
+  "Scripts/regula/comment-allowed-only.lua",
+  "Scripts/regula/no-attach-in-representable-update.lua",
+]
+
+[norms.comment-allowed-only]
+allowed = [
+  "^//%s*MARK",
+  "^// Arrange$",
+  "^// Act$",
+  "^// Assert$",
+  "^// Act & Assert$",
+  "^// NOTE: ",
+  "^// regula:",
+  "^// swift%-format%-ignore",
+  "^// swiftlint:",
+]
+
+[norms.nonisolated-extension]
+enabled = true
+
+[norms.protocol-suffix]
+enabled = true
+
+[norms.localization-key-shape]
+enabled = true
+
+[norms.one-type-per-file]
+enabled = true
+count_private = false
+exempt_files = ["main", "Package", "Previews"]
+skip_extension_files = true
+
+[norms.extension-file]
+enabled = true
+
+[norms.extensions-at-end]
+enabled = true
+
+[norms.bool-name-prefix]
+accept_verb_forms = false
+
+[norms.member-order]
+enabled = true
+enforced_style = "sections"
+
+[norms.redundant-type-annotation]
+enforced_style = "inferred"
+
+[norms.final-class]
+enabled = true
+
+[norms.tests-no-xctest]
+enabled = true
+
+[norms.test-name-shape]
+enabled = true
+enforced_style = "segments"
+
+[norms.aaa-markers]
+enabled = true
+
+[norms.preview-present]
+enabled = true
+
+[norms.file-name-matches-type]
+exempt_files = ["main", "Package", "Previews"]
+
+[norms.mark-format]
+severity = "error"
+
+[norms.mark-section-name]
+enabled = true
+
+[norms.policy-shape]
+enabled = true
+
+[norms.unhandled-throwing-task]
+severity = "warning"
+
+[norms.no-print]
+severity = "warning"
+calls = ["print", "debugPrint", "dump"]
+exclude = ["Sources/NotulaPlayground/Main.swift"]
+
+[norms.no-periodic-timer]
+enabled = true
+
+[norms.no-silent-try]
+enabled = true
+include = ["Sources/**/*.swift"]
+
+[norms.no-system-default]
+enabled = true
+include = ["Sources/**/*.swift", "Tests/**/*.swift"]
+composition_names = ["Live", "live"]
+
+[norms.no-default-dependency]
+enabled = true
+include = ["Sources/**/*.swift"]
+composition_names = ["Live", "live"]
+
+[norms.restricted-imports]
+severity = "error"
+include = ["Sources/NotulaKit/**/*.swift", "Sources/NotulaMarkdownKit/**/*.swift"]
+modules = ["AppKit", "UIKit", "SwiftUI"]
+
+[norms.restricted-types]
+severity = "error"
+include = [
+  "Sources/NotulaKit/**/*.swift",
+  "Sources/NotulaMarkdownKit/**/*.swift",
+  "Sources/NotulaKitEditor/**/*.swift",
+]
+types = ["MainActor"]
+
+[norms.no-attach-in-representable-update]
+include = [
+  "Sources/NotulaKitAppKit/**/*.swift",
+  "Sources/NotulaKitUIKit/**/*.swift",
+  "Sources/NotulaKitEditor/**/*.swift",
+]
+
+[[overrides]]
+files = ["Sources/NotulaPlayground/Main.swift"]
+
+[overrides.norms.no-system-default]
+enabled = false
+
+[overrides.norms.no-default-dependency]
+enabled = false
+
+[[overrides]]
+files = ["Tests/**"]
+
+[overrides.norms.no-system-default]
+test_double_prefixes = ["Mock", "Stub", "Fake", "Spy", "InMemory"]
+
+[[overrides]]
+files = [
+  "Sources/NotulaPlayground/Editor/**",
+  "Sources/NotulaKitAppKit/**",
+  "Sources/NotulaKitUIKit/**",
+]
+
+[overrides.norms.no-system-default]
+check_point_of_use = false
+
+[[overrides]]
+files = ["Sources/NotulaKit/**"]
+
+[overrides.norms.restricted-imports]
+modules = [
+  "AppKit",
+  "UIKit",
+  "SwiftUI",
+  "NotulaMarkdownKit",
+  "NotulaMathKit",
+]
+
+[overrides.norms.restricted-types]
+types = [
+  "MainActor",
+  "MarkdownCodec",
+  "MarkdownLine",
+  "GFMMarkdownCodec",
+  "LinkReferenceTable",
+  "BlockSyntax",
+  "InlineParser",
+  "InlinePrinter",
+  "TableSyntax",
+  "LineSyntax",
+  "FenceContext",
+  "CharacterClass",
+  "InputRules",
+  "ObsidianCalloutHeader",
+  "FootnoteSyntax",
+]
+
+[[overrides]]
+files = ["Sources/NotulaKitAppKit/**"]
+
+[overrides.norms.xcstrings-localization]
+catalog = ["Sources/NotulaKitAppKit/Resources/Localizable.xcstrings"]
+
+[[overrides]]
+files = ["Sources/NotulaKitUIKit/**"]
+
+[overrides.norms.xcstrings-localization]
+catalog = ["Sources/NotulaKitUIKit/Resources/Localizable.xcstrings"]
+
+[[overrides]]
+files = ["Sources/NotulaKitEditor/**"]
+
+[overrides.norms.restricted-types]
+types = ["EditorModel", "NoteDocument", "NoteLayout", "NoteTextView", "NoteEditorView"]
+public_api_only = true
