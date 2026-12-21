@@ -105,12 +105,9 @@ public enum EditorBlockConverter {
         caretOffset: baseOffset, in: model)
 
     case .quote:
-      let nextKind = block.kind.isList ? block.kind : .paragraph
-      let nextDepth = block.kind.isList ? block.depth : 0
-      let nextBlock = BlockStyle(kind: nextKind, depth: nextDepth, quote: block.quote + 1)
-      return applySingleParagraph(
-        id: paragraph.id, content: remaining.withBlock(nextBlock), original: content,
-        caretOffset: baseOffset, in: model)
+      return convertToQuote(
+        paragraphIndex: paragraphIndex, paragraph: paragraph, remaining: remaining,
+        baseOffset: baseOffset, in: model)
 
     case .codeBlock(let language):
       let trimmed = language.trimmingCharacters(in: .whitespaces)
@@ -526,6 +523,36 @@ public enum EditorBlockConverter {
       != nil ? .applied : .rejected(.noChange)
   }
 
+  private static func convertToQuote(
+    paragraphIndex: Int,
+    paragraph: Paragraph,
+    remaining: LineContent,
+    baseOffset: Int,
+    in model: EditorModel
+  ) -> EditorCommandOutcome {
+    let block = paragraph.content.block
+    let nextKind = block.kind.isList ? block.kind : .paragraph
+    let nextDepth = block.kind.isList ? block.depth : 0
+    let nextBlock = BlockStyle(kind: nextKind, depth: nextDepth, quote: block.quote + 1)
+    let updated = remaining.withBlock(nextBlock)
+
+    let paragraphs = model.document.paragraphs
+    let boundarySeparators = EditorBlockBoundary.quoteBoundarySeparatorOperations(
+      around: paragraphIndex...paragraphIndex,
+      in: paragraphs,
+      document: model.document)
+    var operations: [Operation] = [.setContent(id: paragraph.id, content: updated)]
+    if let afterSeparator = boundarySeparators.after {
+      operations.append(afterSeparator)
+    }
+    if let beforeSeparator = boundarySeparators.before {
+      operations.append(beforeSeparator)
+    }
+    return model.run(
+      operations, origin: .command, caretAfter: ModelPosition(id: paragraph.id, offset: baseOffset))
+      != nil ? .applied : .rejected(.noChange)
+  }
+
   private static func convertToAlert(
     kind: AlertKind,
     paragraphIndex: Int,
@@ -561,6 +588,12 @@ public enum EditorBlockConverter {
         ? .applied : .rejected(.noChange)
     }
 
+    let paragraphs = model.document.paragraphs
+    let boundarySeparators = EditorBlockBoundary.quoteBoundarySeparatorOperations(
+      around: paragraphIndex...paragraphIndex,
+      in: paragraphs,
+      document: model.document)
+
     var alertHeader = LineContent(block: BlockStyle(kind: .alert(kind), quote: 1))
     alertHeader.hasLeadingBOM = paragraph.content.hasLeadingBOM
 
@@ -571,11 +604,17 @@ public enum EditorBlockConverter {
     bodyContent.originalLineEnding = paragraph.content.originalLineEnding
 
     let bodyID = model.document.allocateID()
-    let operations: [Operation] = [
-      .setContent(id: paragraph.id, content: alertHeader),
+    var operations: [Operation] = [.setContent(id: paragraph.id, content: alertHeader)]
+    if let afterSeparator = boundarySeparators.after {
+      operations.append(afterSeparator)
+    }
+    operations.append(
       .insertParagraphs(
-        afterID: paragraph.id, items: [ParagraphItem(id: bodyID, content: bodyContent)]),
-    ]
+        afterID: paragraph.id,
+        items: [ParagraphItem(id: bodyID, content: bodyContent)]))
+    if let beforeSeparator = boundarySeparators.before {
+      operations.append(beforeSeparator)
+    }
     return model.run(
       operations, origin: .command, caretAfter: ModelPosition(id: bodyID, offset: baseOffset))
       != nil ? .applied : .rejected(.noChange)

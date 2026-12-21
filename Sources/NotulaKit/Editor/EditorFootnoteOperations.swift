@@ -117,9 +117,7 @@ public enum EditorFootnoteOperations {
         let isLastParagraphTargeted = survivingLastID == startParagraph.id
         let isLastParagraphCurrentlyBlank =
           !isLastParagraphTargeted
-          && paragraphs[lastIndex].content.block.kind == .paragraph
-          && paragraphs[lastIndex].content.block.quote == 0
-          && isBlank(paragraphs[lastIndex].content.text)
+          && EditorBlockBoundary.isWhitespaceOnlyTopLevelBlankLine(paragraphs[lastIndex].content)
         var itemsToInsert: [ParagraphItem] = []
         if !isLastParagraphCurrentlyBlank {
           itemsToInsert.append(
@@ -314,46 +312,36 @@ public enum EditorFootnoteOperations {
     return String(repeating: " ", count: count)
   }
 
-  private static func isBlank(_ units: [UInt16]) -> Bool {
-    units.allSatisfy { $0 == 0x20 || $0 == 0x09 }
-  }
-
   private static func buildDeletionOperations(
     references: [(paragraphIndex: Int, paragraphID: Int, range: Range<Int>)],
     definitionRanges: [ClosedRange<Int>],
     in paragraphs: [Paragraph]
   ) -> [Operation] {
-    var indicesToRemove: Set<Int> = []
-    for range in definitionRanges {
-      for index in range {
-        indicesToRemove.insert(index)
+    var mergedRanges: [ClosedRange<Int>] = []
+    for range in definitionRanges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+      if let previous = mergedRanges.last {
+        let gapRange = (previous.upperBound + 1)..<range.lowerBound
+        let hasOnlyBlankGap = gapRange.allSatisfy {
+          EditorBlockBoundary.isWhitespaceOnlyTopLevelBlankLine(paragraphs[$0].content)
+        }
+        if hasOnlyBlankGap {
+          mergedRanges[mergedRanges.count - 1] = previous.lowerBound...range.upperBound
+          continue
+        }
       }
+      mergedRanges.append(range)
     }
 
-    for range in definitionRanges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
-      let precedingIndex = range.lowerBound - 1
-      guard precedingIndex >= 0, !indicesToRemove.contains(precedingIndex) else { continue }
-      let preceding = paragraphs[precedingIndex].content
-      guard preceding.block.kind == .paragraph, preceding.block.quote == 0,
-        isBlank(preceding.text)
-      else {
-        continue
+    var indicesToRemove: Set<Int> = []
+    for range in mergedRanges {
+      let cleaned = EditorBlockBoundary.removalRangeWithSeparatorCleanup(
+        for: range,
+        in: paragraphs
+      ) { index in
+        EditorBlockBoundary.isWhitespaceOnlyTopLevelBlankLine(paragraphs[index].content)
       }
-      var nextSurviving = range.upperBound + 1
-      while nextSurviving < paragraphs.count, indicesToRemove.contains(nextSurviving) {
-        nextSurviving += 1
-      }
-      let isAtEndOrFollowedByBlank: Bool
-      if nextSurviving >= paragraphs.count {
-        isAtEndOrFollowedByBlank = true
-      } else {
-        let nextContent = paragraphs[nextSurviving].content
-        isAtEndOrFollowedByBlank =
-          nextContent.block.kind == .paragraph && nextContent.block.quote == 0
-          && isBlank(nextContent.text)
-      }
-      if isAtEndOrFollowedByBlank {
-        indicesToRemove.insert(precedingIndex)
+      for index in cleaned {
+        indicesToRemove.insert(index)
       }
     }
 
@@ -364,6 +352,20 @@ public enum EditorFootnoteOperations {
     }
 
     let removedIDs = Set(indicesToRemove.map { paragraphs[$0].id })
+
+    if keepFirstAsEmpty {
+      var empty = LineContent()
+      empty.hasLeadingBOM = paragraphs[0].content.hasLeadingBOM
+      operations.append(.setContent(id: paragraphs[0].id, content: empty))
+    } else if indicesToRemove.contains(0),
+      let firstSurvivingIndex = (0..<paragraphs.count).first(where: {
+        !indicesToRemove.contains($0)
+      }),
+      let bomOperation = EditorBlockBoundary.leadingBOMTransferOperation(
+        removing: 0...(firstSurvivingIndex - 1), in: paragraphs)
+    {
+      operations.append(bomOperation)
+    }
 
     var groupedReferences: [Int: [Range<Int>]] = [:]
     for ref in references where !removedIDs.contains(ref.paragraphID) {
@@ -381,20 +383,6 @@ public enum EditorFootnoteOperations {
             insert: [],
             styles: nil))
       }
-    }
-
-    if keepFirstAsEmpty {
-      var empty = LineContent()
-      empty.hasLeadingBOM = paragraphs[0].content.hasLeadingBOM
-      operations.append(.setContent(id: paragraphs[0].id, content: empty))
-    } else if indicesToRemove.contains(0), paragraphs[0].content.hasLeadingBOM,
-      let firstSurvivingIndex = (0..<paragraphs.count).first(where: {
-        !indicesToRemove.contains($0)
-      })
-    {
-      var content = paragraphs[firstSurvivingIndex].content
-      content.hasLeadingBOM = true
-      operations.append(.setContent(id: paragraphs[firstSurvivingIndex].id, content: content))
     }
 
     if !indicesToRemove.isEmpty {

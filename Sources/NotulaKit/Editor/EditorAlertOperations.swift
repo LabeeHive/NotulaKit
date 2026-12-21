@@ -96,6 +96,10 @@ public enum EditorAlertOperations {
     let firstIndex = targetRange.lowerBound
     let firstParagraph = paragraphs[firstIndex]
     let hadLeadingBOM = firstIndex == 0 && firstParagraph.content.hasLeadingBOM
+    let boundarySeparators = EditorBlockBoundary.quoteBoundarySeparatorOperations(
+      around: targetRange,
+      in: paragraphs,
+      document: model.document)
 
     for index in targetRange {
       let paragraph = paragraphs[index]
@@ -122,6 +126,12 @@ public enum EditorAlertOperations {
       .insertParagraphs(
         afterID: afterID,
         items: [ParagraphItem(id: model.document.allocateID(), content: headerContent)]))
+    if let beforeSeparator = boundarySeparators.before {
+      operations.append(beforeSeparator)
+    }
+    if let afterSeparator = boundarySeparators.after {
+      operations.append(afterSeparator)
+    }
 
     return model.run(operations, origin: .command, caretAfter: nil) != nil
       ? .applied : .rejected(.noChange)
@@ -158,10 +168,10 @@ public enum EditorAlertOperations {
 
     var operations: [Operation] = [.removeParagraphs(ids: [headerParagraph.id])]
     let firstBody = paragraphs[info.startParagraph + 1]
-    if info.startParagraph == 0, headerParagraph.content.hasLeadingBOM {
-      var updatedBody = firstBody.content
-      updatedBody.hasLeadingBOM = true
-      operations.append(.setContent(id: firstBody.id, content: updatedBody))
+    if let bomOperation = EditorBlockBoundary.leadingBOMTransferOperation(
+      removing: info.startParagraph...info.startParagraph, in: paragraphs)
+    {
+      operations.append(bomOperation)
     }
 
     let caretAfter: ModelPosition?

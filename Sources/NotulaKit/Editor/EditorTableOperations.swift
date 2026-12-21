@@ -371,13 +371,19 @@ public enum EditorTableOperations {
         operations, origin: .command, caretAfter: ModelPosition(id: first.id, offset: 0)) != nil
         ? .applied : .rejected(.invalidRange)
     }
+    let tableQuote = paragraphs[range.lowerBound].content.block.quote
     let removing = Array(paragraphs[range])
     var operations: [Operation] = [.removeParagraphs(ids: removing.map(\.id))]
-    if range.lowerBound == 0, paragraphs[0].content.hasLeadingBOM {
-      let nextFirst = paragraphs[range.upperBound + 1]
-      var content = nextFirst.content
-      content.hasLeadingBOM = true
-      operations.append(.setContent(id: nextFirst.id, content: content))
+    if let bomOperation = EditorBlockBoundary.leadingBOMTransferOperation(
+      removing: range, in: paragraphs)
+    {
+      operations.append(bomOperation)
+    }
+    if tableQuote == 0,
+      let quoteSeparator = EditorBlockBoundary.postDeleteQuoteSeparatorOperation(
+        removing: range, in: paragraphs, document: model.document)
+    {
+      operations.append(quoteSeparator)
     }
     let caretAfter: ModelPosition
     if range.upperBound + 1 < paragraphs.count {
@@ -997,8 +1003,11 @@ public enum EditorTableOperations {
       headerCells = [CellData](repeating: CellData(text: []), count: columnCount)
       bodyRows = matrix[...]
     }
-    let headerContent = buildRow(
+    var headerContent = buildRow(
       cells: headerCells, block: BlockStyle(kind: .tableHeader, quote: quote))
+    if isReusingCurrentParagraph && targetIndex == 0 {
+      headerContent.hasLeadingBOM = paragraph.content.hasLeadingBOM
+    }
     let delimiterContent = LineContent(
       block: BlockStyle(
         kind: .tableDelimiter(alignments: [TableAlignment](repeating: .none, count: columnCount)),
