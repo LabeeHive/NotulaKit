@@ -81,7 +81,16 @@ public enum StructureRules {
             text: content.text, spans: content.spans, block: BlockStyle(quote: block.quote))
           content = LineContent(block: block)
         }
-      case .alert, .attachment:
+      case .alert:
+        indentedCodeQuote = nil
+        if opener != nil {
+          content = LineContent(block: BlockStyle(kind: .code, quote: block.quote))
+        } else if !content.isEmpty, content.original == nil {
+          spill = LineContent(
+            text: content.text, spans: content.spans, block: BlockStyle(quote: block.quote))
+          content = LineContent(block: block)
+        }
+      case .attachment:
         indentedCodeQuote = nil
         if opener != nil {
           content = LineContent(block: BlockStyle(kind: .code, quote: block.quote))

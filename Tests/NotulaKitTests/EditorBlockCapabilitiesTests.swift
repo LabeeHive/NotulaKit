@@ -268,12 +268,256 @@ struct EditorBlockCapabilitiesTests {
         ))
   }
 
+  @Test func capabilities_BlankSeparatedParagraphsAndBlankLines_MatchesExecutionOutcomes() {
+    // Arrange
+    let markdown = "one\n\ntwo\n\nthree\n"
+
+    // Act
+    let firstCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 0, offset: 1))
+    }
+    let separatorCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 1, offset: 0))
+    }
+    let middleCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 2, offset: 1))
+    }
+    let lastCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 4, offset: 1))
+    }
+    let trailingBlankCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 5, offset: 0))
+    }
+
+    // Assert
+    #expect(
+      firstCaps
+        == EditorBlockCapabilities(
+          targetRange: 0...0,
+          canMoveUp: false,
+          canMoveDown: true,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      separatorCaps
+        == EditorBlockCapabilities(
+          targetRange: 1...1,
+          canMoveUp: false,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      middleCaps
+        == EditorBlockCapabilities(
+          targetRange: 2...2,
+          canMoveUp: true,
+          canMoveDown: true,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      lastCaps
+        == EditorBlockCapabilities(
+          targetRange: 4...4,
+          canMoveUp: true,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      trailingBlankCaps
+        == EditorBlockCapabilities(
+          targetRange: 5...5,
+          canMoveUp: false,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+  }
+
+  @Test func capabilities_LeadingAndTrailingBlankLines_RespectsBoundariesWithParity() {
+    // Arrange
+    let markdown = "\nOnly\n"
+
+    // Act
+    let leadingCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 0, offset: 0))
+    }
+    let onlyCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 1, offset: 2))
+    }
+    let trailingCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 2, offset: 0))
+    }
+
+    // Assert
+    #expect(
+      leadingCaps
+        == EditorBlockCapabilities(
+          targetRange: 0...0,
+          canMoveUp: false,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      onlyCaps
+        == EditorBlockCapabilities(
+          targetRange: 1...1,
+          canMoveUp: false,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      trailingCaps
+        == EditorBlockCapabilities(
+          targetRange: 2...2,
+          canMoveUp: false,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+  }
+
+  @Test func capabilities_LooseNestedListAndInnerBlankLine_MatchesExecutionOutcomes() {
+    // Arrange
+    let markdown = """
+      - Parent
+        - Child 1
+
+        - Child 2
+      - Other
+      """
+
+    // Act
+    let child1Caps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 1, offset: 2))
+    }
+    let innerBlankCaps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 2, offset: 0))
+    }
+    let child2Caps = verifyParity(markdown: markdown) { model in
+      model.setCaret(TextPosition(paragraph: 3, offset: 2))
+    }
+
+    // Assert
+    #expect(
+      child1Caps
+        == EditorBlockCapabilities(
+          targetRange: 1...1,
+          canMoveUp: false,
+          canMoveDown: true,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      innerBlankCaps
+        == EditorBlockCapabilities(
+          targetRange: 2...2,
+          canMoveUp: false,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      child2Caps
+        == EditorBlockCapabilities(
+          targetRange: 3...3,
+          canMoveUp: true,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+  }
+
+  @Test func capabilities_AdjacentAlertsInMemory_MatchesExecutionOutcomes() {
+    // Arrange
+    let contents = [
+      LineContent(block: BlockStyle(kind: .alert(.note), quote: 1)),
+      LineContent("A", block: BlockStyle(quote: 1)),
+      LineContent(block: BlockStyle(kind: .alert(.tip), quote: 1)),
+      LineContent("B", block: BlockStyle(quote: 1)),
+    ]
+
+    // Act
+    let firstAlertCaps = verifyParity(contents: contents) { model in
+      model.setCaret(TextPosition(paragraph: 1, offset: 1))
+    }
+    let secondAlertCaps = verifyParity(contents: contents) { model in
+      model.setCaret(TextPosition(paragraph: 3, offset: 1))
+    }
+
+    // Assert
+    #expect(
+      firstAlertCaps
+        == EditorBlockCapabilities(
+          targetRange: 0...1,
+          canMoveUp: false,
+          canMoveDown: true,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+    #expect(
+      secondAlertCaps
+        == EditorBlockCapabilities(
+          targetRange: 2...3,
+          canMoveUp: true,
+          canMoveDown: false,
+          canDuplicate: true,
+          canDelete: true,
+          isReadOnly: false
+        ))
+  }
+
   private func verifyParity(
     markdown: String,
     isReadOnly: Bool = false,
     setup: (EditorModel) -> Void
   ) -> EditorBlockCapabilities {
-    let baseModel = EditorModel(markdown: markdown)
+    verifyParity(
+      makeModel: { EditorModel(markdown: markdown) },
+      isReadOnly: isReadOnly,
+      setup: setup
+    )
+  }
+
+  private func verifyParity(
+    contents: [LineContent],
+    isReadOnly: Bool = false,
+    setup: (EditorModel) -> Void
+  ) -> EditorBlockCapabilities {
+    verifyParity(
+      makeModel: {
+        EditorModel(
+          document: NoteDocument(contents: contents, lineEnding: .lf),
+          history: History(groupDelay: 0.5, maxEntries: 200, now: { 0 }))
+      },
+      isReadOnly: isReadOnly,
+      setup: setup
+    )
+  }
+
+  private func verifyParity(
+    makeModel: () -> EditorModel,
+    isReadOnly: Bool,
+    setup: (EditorModel) -> Void
+  ) -> EditorBlockCapabilities {
+    let baseModel = makeModel()
     setup(baseModel)
     let caps = EditorBlockOperations.capabilities(in: baseModel, isReadOnly: isReadOnly)
 
@@ -287,22 +531,22 @@ struct EditorBlockCapabilitiesTests {
     #expect(
       caps.canDelete == EditorBlockOperations.canDelete(in: baseModel, isReadOnly: isReadOnly))
 
-    let upModel = EditorModel(markdown: markdown)
+    let upModel = makeModel()
     setup(upModel)
     let upOutcome = EditorBlockOperations.moveUp(in: upModel, isReadOnly: isReadOnly)
     #expect(caps.canMoveUp == upOutcome.isApplied)
 
-    let downModel = EditorModel(markdown: markdown)
+    let downModel = makeModel()
     setup(downModel)
     let downOutcome = EditorBlockOperations.moveDown(in: downModel, isReadOnly: isReadOnly)
     #expect(caps.canMoveDown == downOutcome.isApplied)
 
-    let dupModel = EditorModel(markdown: markdown)
+    let dupModel = makeModel()
     setup(dupModel)
     let dupOutcome = EditorBlockOperations.duplicate(in: dupModel, isReadOnly: isReadOnly)
     #expect(caps.canDuplicate == dupOutcome.isApplied)
 
-    let delModel = EditorModel(markdown: markdown)
+    let delModel = makeModel()
     setup(delModel)
     let delOutcome = EditorBlockOperations.delete(in: delModel, isReadOnly: isReadOnly)
     #expect(caps.canDelete == delOutcome.isApplied)
