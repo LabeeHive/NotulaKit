@@ -91,12 +91,14 @@ private final class StubTablePasteHost: EditorHostProtocol {
 struct NotulaEditorTablePasteTests {
   // MARK: - Properties
 
-  private static let docOneID = UUID(uuidString: "00000000-0000-0000-0000-000000000401")!
-  private static let docTwoID = UUID(uuidString: "00000000-0000-0000-0000-000000000402")!
+  private static let docOneID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0x01))
+  private static let docTwoID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0x02))
 
   // MARK: - Tests
 
-  @Test func proxy_InterceptPasteReadCellsAndPasteAtAnchor_CompletesHostWorkflowWithUndoRedo() {
+  @Test func proxy_InterceptPasteReadCellsAndPasteAtAnchor_CompletesHostWorkflowWithUndoRedo()
+    throws
+  {
     // Arrange
     let source = "概要\n\n| A | B |\n| --- | --- |\n| old1 | old2 |\n| old3 | old4 |"
     let session = NotulaEditorSession(documentID: Self.docOneID)
@@ -114,7 +116,7 @@ struct NotulaEditorTablePasteTests {
     // Act
     let isClaimed = host.simulatePaste("x\ty\nz\tw")
     host.underlyingModel.setCaret(TextPosition(paragraph: 0, offset: 0))
-    let anchor = capturedAnchor!
+    let anchor = try #require(capturedAnchor)
     let coord = session.table.cellCoordinate(at: anchor)
     let existing = session.table.readCells(at: anchor, rowCount: 2, columnCount: 2)
     let grid = [["line1\nline2", "new2"], ["new3", "new4"]]
@@ -144,12 +146,12 @@ struct NotulaEditorTablePasteTests {
     #expect(afterRedo == afterPaste)
   }
 
-  @Test func proxy_PasteNewTableWithoutHeaderAfterParagraph_SeparatesWithBlankLine() {
+  @Test func proxy_PasteNewTableWithoutHeaderAfterParagraph_SeparatesWithBlankLine() throws {
     // Arrange
     let session = NotulaEditorSession(documentID: Self.docOneID)
     let host = StubTablePasteHost(markdown: "メモ本文")
     session.attachHost(host)
-    let anchor = session.insertion.capture(at: TextPosition(paragraph: 0, offset: 4))!
+    let anchor = try #require(session.insertion.capture(at: TextPosition(paragraph: 0, offset: 4)))
 
     // Act
     let existingOutside = session.table.readCells(at: anchor, rowCount: 2, columnCount: 2)
@@ -169,7 +171,7 @@ struct NotulaEditorTablePasteTests {
     #expect(reloaded.paragraphs[4].content.block.kind == .tableRow)
   }
 
-  @Test func proxy_WhenReadOnlyComposingWrongDocumentOrDetached_RejectsSafely() {
+  @Test func proxy_WhenReadOnlyComposingWrongDocumentOrDetached_RejectsSafely() throws {
     // Arrange
     let source = "| A | B |\n| --- | --- |\n| 1 | 2 |"
     let sessionOne = NotulaEditorSession(documentID: Self.docOneID)
@@ -178,8 +180,10 @@ struct NotulaEditorTablePasteTests {
     let hostTwo = StubTablePasteHost(markdown: source)
     sessionOne.attachHost(hostOne)
     sessionTwo.attachHost(hostTwo)
-    let anchorOne = sessionOne.insertion.capture(at: TextPosition(paragraph: 2, offset: 0))!
-    let anchorTwo = sessionTwo.insertion.capture(at: TextPosition(paragraph: 2, offset: 0))!
+    let anchorOne = try #require(
+      sessionOne.insertion.capture(at: TextPosition(paragraph: 2, offset: 0)))
+    let anchorTwo = try #require(
+      sessionTwo.insertion.capture(at: TextPosition(paragraph: 2, offset: 0)))
 
     // Act
     let wrongDocRead = sessionOne.table.readCells(at: anchorTwo, rowCount: 1, columnCount: 1)

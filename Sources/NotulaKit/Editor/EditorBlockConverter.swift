@@ -185,11 +185,8 @@ public enum EditorBlockConverter {
     var cursor = line.startIndex
     while cursor < line.endIndex {
       let char = line[cursor]
-      if char == " " || char == "\t" || char == ">" {
-        cursor = line.index(after: cursor)
-      } else {
-        break
-      }
+      guard char == " " || char == "\t" || char == ">" else { break }
+      cursor = line.index(after: cursor)
     }
     return String(line[cursor...])
   }

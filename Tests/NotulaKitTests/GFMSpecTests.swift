@@ -103,11 +103,13 @@ struct GFMSpecTests {
         continue
       }
       checked += 1
-      if let mismatch {
-        report.append(
-          "#\(example.number) \(example.section): \(mismatch)\n  md: \(example.markdown.debugDescription)"
-        )
-      }
+      Self.appendMismatch(
+        mismatch,
+        number: example.number,
+        section: example.section,
+        markdown: example.markdown,
+        to: &report
+      )
     }
 
     // Assert
@@ -137,8 +139,8 @@ struct GFMSpecTests {
     }
 
     // Assert
-    let summary = bySection.keys.sorted().map { section in
-      let counts = bySection[section]!
+    let summary = bySection.keys.sorted().compactMap { section in
+      guard let counts = bySection[section] else { return nil }
       return "\(section): \(counts.passed)/\(counts.total)"
     }.joined(separator: "\n")
     #expect(passed >= 511, "GFM HTML compliance \(passed)/\(GFMSpec.examples.count)\n\(summary)")
@@ -171,5 +173,16 @@ struct GFMSpecTests {
       let actual = bySection[section]?.passed ?? 0
       #expect(actual >= floor, "\(section): \(actual) < \(floor)\n\(summary)")
     }
+  }
+
+  private static func appendMismatch(
+    _ mismatch: String?,
+    number: Int,
+    section: String,
+    markdown: String,
+    to report: inout [String]
+  ) {
+    guard let mismatch else { return }
+    report.append("#\(number) \(section): \(mismatch)\n  md: \(markdown.debugDescription)")
   }
 }

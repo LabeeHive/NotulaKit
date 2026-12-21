@@ -25,11 +25,13 @@ final class FontSet {
     let lineGap: CGFloat
   }
 
-  private static let sharedCacheLock = OSAllocatedUnfairLock()
-  nonisolated(unsafe) private static var sharedCache: [FontKey: CTFont] = [:]
-  nonisolated(unsafe) private static var missingCustomKeys: Set<FontKey> = []
-  nonisolated(unsafe) private static var sharedMetricsCache: [LineMetricsKey: LineHeightMetrics] =
-    [:]
+  private struct SharedCache {
+    var fonts: [FontKey: CTFont] = [:]
+    var missingCustomKeys: Set<FontKey> = []
+    var metrics: [LineMetricsKey: LineHeightMetrics] = [:]
+  }
+
+  private static let sharedCacheLock = OSAllocatedUnfairLock(uncheckedState: SharedCache())
 
   private var cache: [FontKey: CTFont] = [:]
   private var missingCache: Set<FontKey> = []
@@ -85,10 +87,11 @@ final class FontSet {
     let key = LineMetricsKey(
       family: normalizedFamily, size: size, isBold: bold, isMono: mono, lineGap: lineGap)
     if let cached = metricsCache[key] { return cached }
-    let shared = Self.sharedCacheLock.withLockUnchecked {
-      if let existing = Self.sharedMetricsCache[key] { return existing }
+    let shared = Self.sharedCacheLock.withLockUnchecked { sharedCache in
+      if let existing = sharedCache.metrics[key] { return existing }
       let font = Self.unlockedResolvedFont(
-        family: normalizedFamily, size: size, bold: bold, italic: false, mono: mono)
+        family: normalizedFamily, size: size, bold: bold, italic: false, mono: mono,
+        cache: &sharedCache)
       let ascent = CTFontGetAscent(font)
       let descent = CTFontGetDescent(font)
       let sample = CTLineCreateWithAttributedString(
@@ -100,7 +103,7 @@ final class FontSet {
       let created = LineHeightMetrics(
         latin: ceil(ascent + descent + lineGap),
         wide: ceil(max(ascent, wideAscent) + max(descent, wideDescent) + lineGap))
-      Self.sharedMetricsCache[key] = created
+      sharedCache.metrics[key] = created
       return created
     }
     metricsCache[key] = shared
@@ -108,51 +111,52 @@ final class FontSet {
   }
 
   private static func unlockedResolvedFont(
-    family: String?, size: CGFloat, bold: Bool, italic: Bool, mono: Bool
+    family: String?, size: CGFloat, bold: Bool, italic: Bool, mono: Bool,
+    cache: inout SharedCache
   ) -> CTFont {
     if let family {
       let customKey = FontKey(
         family: family, size: mono ? size * 0.92 : size, isBold: bold, isItalic: italic,
         isMono: false)
-      if let existing = sharedCache[customKey] {
+      if let existing = cache.fonts[customKey] {
         return existing
       }
-      if !missingCustomKeys.contains(customKey) {
+      if !cache.missingCustomKeys.contains(customKey) {
         if let created = makeCustomFont(for: customKey) {
-          sharedCache[customKey] = created
+          cache.fonts[customKey] = created
           return created
         }
-        missingCustomKeys.insert(customKey)
+        cache.missingCustomKeys.insert(customKey)
       }
     }
     let systemKey = FontKey(
       family: nil, size: size, isBold: bold, isItalic: italic, isMono: mono)
-    if let existing = sharedCache[systemKey] {
+    if let existing = cache.fonts[systemKey] {
       return existing
     }
     let created = makeSystemFont(for: systemKey)
-    sharedCache[systemKey] = created
+    cache.fonts[systemKey] = created
     return created
   }
 
   private static func sharedFont(for key: FontKey) -> CTFont {
-    sharedCacheLock.withLockUnchecked {
-      if let cached = sharedCache[key] { return cached }
+    sharedCacheLock.withLockUnchecked { sharedCache in
+      if let cached = sharedCache.fonts[key] { return cached }
       let created = makeSystemFont(for: key)
-      sharedCache[key] = created
+      sharedCache.fonts[key] = created
       return created
     }
   }
 
   private static func sharedCustomFont(for key: FontKey) -> CTFont? {
-    sharedCacheLock.withLockUnchecked {
-      if let cached = sharedCache[key] { return cached }
-      if missingCustomKeys.contains(key) { return nil }
+    sharedCacheLock.withLockUnchecked { sharedCache in
+      if let cached = sharedCache.fonts[key] { return cached }
+      if sharedCache.missingCustomKeys.contains(key) { return nil }
       if let created = makeCustomFont(for: key) {
-        sharedCache[key] = created
+        sharedCache.fonts[key] = created
         return created
       }
-      missingCustomKeys.insert(key)
+      sharedCache.missingCustomKeys.insert(key)
       return nil
     }
   }

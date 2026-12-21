@@ -91,7 +91,7 @@ private final class StubAlertBlockHost: EditorHostProtocol {
 
 @MainActor
 struct NotulaEditorAlertAndBlockTests {
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-000000000511")!
+  private static let documentID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x11))
 
   @Test func session_AlertSetKindAcrossAllFiveKinds_UpdatesStateAndSupportsUndoRedo() {
     // Arrange
@@ -401,7 +401,8 @@ struct NotulaEditorAlertAndBlockTests {
   }
 
   #if os(macOS)
-    @Test func appKitHost_BlockHighlightLifecycle_PreservesDocumentAndClearsOnLoadOrDetach() {
+    @Test func appKitHost_BlockHighlightLifecycle_PreservesDocumentAndClearsOnLoadOrDetach() throws
+    {
       // Arrange
       let markdown = "# Heading\nParagraph one\nParagraph two"
       let textView = NoteTextView(markdown: markdown)
@@ -415,10 +416,8 @@ struct NotulaEditorAlertAndBlockTests {
       session.blocks.highlightTargetRange(0...1)
       let highlightedOnView = textView.highlightedBlockRange
       let highlightedOnSession = session.highlightedBlockRange
-      let rep = textView.bitmapImageRepForCachingDisplay(in: textView.bounds)
-      if let rep {
-        textView.cacheDisplay(in: textView.bounds, to: rep)
-      }
+      let rep = try #require(textView.bitmapImageRepForCachingDisplay(in: textView.bounds))
+      textView.cacheDisplay(in: textView.bounds, to: rep)
       let revisionAfterHighlight = textView.model.revision
       let canUndoAfterHighlight = textView.model.history.canUndo
       let markdownAfterHighlight = textView.model.document.exportMarkdown()
@@ -436,7 +435,6 @@ struct NotulaEditorAlertAndBlockTests {
       // Assert
       #expect(highlightedOnView == 0...1)
       #expect(highlightedOnSession == 0...1)
-      #expect(rep != nil)
       #expect(revisionAfterHighlight == initialRevision)
       #expect(!canUndoAfterHighlight)
       #expect(markdownAfterHighlight == markdown)

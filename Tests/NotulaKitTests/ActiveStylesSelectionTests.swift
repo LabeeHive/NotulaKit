@@ -5,7 +5,7 @@ import Testing
 @testable import NotulaMarkdownKit
 
 struct ActiveStylesSelectionTests {
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-0000000000A1")!
+  private static let documentID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xA1))
 
   private static let allToggleStyles: [InlineStyle] = [.bold, .italic, .strike, .highlight, .code]
 

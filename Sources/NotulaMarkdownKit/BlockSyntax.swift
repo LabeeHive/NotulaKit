@@ -66,7 +66,7 @@ public enum BlockSyntax {
             quote: quote, leadingSpaces: listColumn + closing.indent,
             kind: .fence(
               marker: String(
-                repeating: Character(Unicode.Scalar(fence.unit)!), count: closing.length)
+                decoding: repeatElement(fence.unit, count: closing.length), as: UTF16.self)
             ),
             content: [], contentColumn: 0, isFenceOpen: false)
         }
@@ -81,7 +81,8 @@ public enum BlockSyntax {
         return LineSyntax(
           quote: quote, leadingSpaces: closing.indent,
           kind: .fence(
-            marker: String(repeating: Character(Unicode.Scalar(fence.unit)!), count: closing.length)
+            marker: String(
+              decoding: repeatElement(fence.unit, count: closing.length), as: UTF16.self)
           ),
           content: [], contentColumn: 0, isFenceOpen: false)
       }
@@ -113,7 +114,7 @@ public enum BlockSyntax {
     {
       let info = decodeInfoString(trim(opening.info))
       let marker = String(
-        repeating: Character(Unicode.Scalar(opening.unit)!), count: opening.length)
+        decoding: repeatElement(opening.unit, count: opening.length), as: UTF16.self)
       return LineSyntax(
         quote: quote, leadingSpaces: indentColumns, kind: .fence(marker: marker), content: info,
         contentColumn: indentColumns >= 4 ? parentColumn : 0, isFenceOpen: true)
@@ -142,7 +143,7 @@ public enum BlockSyntax {
       {
         let info = decodeInfoString(trim(opening.info))
         let marker = String(
-          repeating: Character(Unicode.Scalar(opening.unit)!), count: opening.length)
+          decoding: repeatElement(opening.unit, count: opening.length), as: UTF16.self)
         return LineSyntax(
           quote: quote, leadingSpaces: contentColumn + opening.indent,
           kind: .fence(marker: marker), content: info, contentColumn: contentColumn,

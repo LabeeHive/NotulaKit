@@ -89,11 +89,17 @@ struct VideoEmbedSheet: View {
         Button {
           openURL(externalURL)
         } label: {
-          Label("Open in Browser", systemImage: "safari")
+          Label(
+            String(localized: "playground.video.openInBrowser", defaultValue: "Open in Browser"),
+            systemImage: "safari"
+          )
         }
         .controlSize(.small)
       }
-      Button("Close", role: .cancel) {
+      Button(
+        String(localized: "playground.video.close", defaultValue: "Close"),
+        role: .cancel
+      ) {
         dismiss()
       }
       .keyboardShortcut(.cancelAction)
@@ -114,10 +120,20 @@ struct VideoEmbedSheet: View {
         Image(systemName: "play.slash")
           .font(.largeTitle)
           .foregroundStyle(.secondary)
-          .accessibilityLabel("Video cannot be played")
-        Text("Could not build an embed URL for this video")
-          .font(.callout)
-          .foregroundStyle(.secondary)
+          .accessibilityLabel(
+            String(
+              localized: "playground.video.unavailableAccessibility",
+              defaultValue: "Video cannot be played"
+            )
+          )
+        Text(
+          String(
+            localized: "playground.video.unavailableMessage",
+            defaultValue: "Could not build an embed URL for this video"
+          )
+        )
+        .font(.callout)
+        .foregroundStyle(.secondary)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

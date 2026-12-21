@@ -52,15 +52,8 @@
 
   @MainActor
   struct NotulaMarkdownEditorLinkActivationTests {
-    private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000701")!
+    private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x01))
     private static let sampleMarkdown = "Watch [12:34](https://youtu.be/abc?t=754) now"
-    private static let expectedActivation = LinkActivation(
-      url: URL(string: "https://youtu.be/abc?t=754")!,
-      rawURL: "https://youtu.be/abc?t=754",
-      displayText: "12:34",
-      paragraphIndex: 0,
-      range: 6..<11
-    )
 
     @Test func linkActivation_CommandClickAndHandlerReturnsTrue_InvokesHandlerWithoutOpening()
       throws
@@ -79,11 +72,12 @@
       let host = mount(LinkActivationHostView(state: state))
       defer { host.window.orderOut(nil) }
       let editorView = try prepare(host, openedURLs: { openedURLs.append($0) })
-      let clickPoint = linkWindowPoint(in: editorView, window: host.window, characterOffset: 7)
+      let clickPoint = try #require(
+        linkWindowPoint(in: editorView, window: host.window, characterOffset: 7))
 
       // Act
-      if let clickPoint,
-        let event = NSEvent.mouseEvent(
+      let event = try #require(
+        NSEvent.mouseEvent(
           with: .leftMouseDown,
           location: clickPoint,
           modifierFlags: .command,
@@ -94,13 +88,11 @@
           clickCount: 1,
           pressure: 1
         )
-      {
-        editorView.mouseDown(with: event)
-      }
+      )
+      editorView.mouseDown(with: event)
 
       // Assert
-      #expect(clickPoint != nil)
-      #expect(received == [Self.expectedActivation])
+      #expect(received == [try Self.expectedActivation()])
       #expect(openedURLs.isEmpty)
     }
 
@@ -125,8 +117,9 @@
       editorView.perform(NSSelectorFromString("openLinkAction:"), with: nil)
 
       // Assert
-      #expect(received == [Self.expectedActivation])
-      #expect(openedURLs == [Self.expectedActivation.url])
+      let expected = try Self.expectedActivation()
+      #expect(received == [expected])
+      #expect(openedURLs == [expected.url])
     }
 
     @Test func linkActivation_NoHandlerConfigured_CallsLinkOpenerOnce() throws {
@@ -146,7 +139,7 @@
       editorView.perform(NSSelectorFromString("openLinkAction:"), with: nil)
 
       // Assert
-      #expect(openedURLs == [Self.expectedActivation.url])
+      #expect(openedURLs == [try Self.expectedActivation().url])
     }
 
     @Test func linkActivation_CommandReturnOnLink_InvokesHandlerAndDoesNotInsertNewline() throws {
@@ -167,23 +160,24 @@
       moveCaret(in: editorView, to: 7)
 
       // Act
-      if let event = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: .command,
-        timestamp: 0,
-        windowNumber: host.window.windowNumber,
-        context: nil,
-        characters: "\r",
-        charactersIgnoringModifiers: "\r",
-        isARepeat: false,
-        keyCode: 36
-      ) {
-        editorView.keyDown(with: event)
-      }
+      let event = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown,
+          location: .zero,
+          modifierFlags: .command,
+          timestamp: 0,
+          windowNumber: host.window.windowNumber,
+          context: nil,
+          characters: "\r",
+          charactersIgnoringModifiers: "\r",
+          isARepeat: false,
+          keyCode: 36
+        )
+      )
+      editorView.keyDown(with: event)
 
       // Assert
-      #expect(received == [Self.expectedActivation])
+      #expect(received == [try Self.expectedActivation()])
       #expect(openedURLs.isEmpty)
       #expect(state.markdown == Self.sampleMarkdown)
     }
@@ -203,10 +197,11 @@
       let host = mount(LinkActivationHostView(state: state))
       defer { host.window.orderOut(nil) }
       let editorView = try prepare(host, openedURLs: { openedURLs.append($0) })
-      let textClient = editorView as? NSTextInputClient
+      let textClient: NSTextInputClient = editorView
       moveCaret(in: editorView, to: 7)
-      let clickPoint = linkWindowPoint(in: editorView, window: host.window, characterOffset: 7)
-      textClient?.setMarkedText(
+      let clickPoint = try #require(
+        linkWindowPoint(in: editorView, window: host.window, characterOffset: 7))
+      textClient.setMarkedText(
         "かな",
         selectedRange: NSRange(location: 0, length: 2),
         replacementRange: NSRange(location: NSNotFound, length: 0)
@@ -214,22 +209,23 @@
 
       // Act
       editorView.perform(NSSelectorFromString("openLinkAction:"), with: nil)
-      if let keyEvent = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: .command,
-        timestamp: 0,
-        windowNumber: host.window.windowNumber,
-        context: nil,
-        characters: "\r",
-        charactersIgnoringModifiers: "\r",
-        isARepeat: false,
-        keyCode: 36
-      ) {
-        editorView.keyDown(with: keyEvent)
-      }
-      if let clickPoint,
-        let mouseEvent = NSEvent.mouseEvent(
+      let keyEvent = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown,
+          location: .zero,
+          modifierFlags: .command,
+          timestamp: 0,
+          windowNumber: host.window.windowNumber,
+          context: nil,
+          characters: "\r",
+          charactersIgnoringModifiers: "\r",
+          isARepeat: false,
+          keyCode: 36
+        )
+      )
+      editorView.keyDown(with: keyEvent)
+      let mouseEvent = try #require(
+        NSEvent.mouseEvent(
           with: .leftMouseDown,
           location: clickPoint,
           modifierFlags: .command,
@@ -240,9 +236,8 @@
           clickCount: 1,
           pressure: 1
         )
-      {
-        editorView.mouseDown(with: mouseEvent)
-      }
+      )
+      editorView.mouseDown(with: mouseEvent)
 
       // Assert
       #expect(received.isEmpty)
@@ -271,12 +266,12 @@
       for _ in 0..<3 {
         editorView.doCommand(by: #selector(NSResponder.moveRightAndModifySelection(_:)))
       }
-      let clickPoint = linkWindowPoint(in: editorView, window: host.window, characterOffset: 7)
+      let clickPoint = try #require(
+        linkWindowPoint(in: editorView, window: host.window, characterOffset: 7))
 
       // Act
-      let menuActions: [Selector?]
-      if let clickPoint,
-        let rightClick = NSEvent.mouseEvent(
+      let rightClick = try #require(
+        NSEvent.mouseEvent(
           with: .rightMouseDown,
           location: clickPoint,
           modifierFlags: [],
@@ -287,28 +282,26 @@
           clickCount: 1,
           pressure: 1
         )
-      {
-        menuActions = editorView.menu(for: rightClick)?.items.map(\.action) ?? []
-      } else {
-        menuActions = []
-      }
+      )
+      let menuActions = editorView.menu(for: rightClick)?.items.map(\.action) ?? []
       editorView.perform(NSSelectorFromString("openLinkAction:"), with: nil)
-      if let keyEvent = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: .command,
-        timestamp: 0,
-        windowNumber: host.window.windowNumber,
-        context: nil,
-        characters: "\r",
-        charactersIgnoringModifiers: "\r",
-        isARepeat: false,
-        keyCode: 36
-      ) {
-        editorView.keyDown(with: keyEvent)
-      }
-      if let clickPoint,
-        let mouseEvent = NSEvent.mouseEvent(
+      let keyEvent = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown,
+          location: .zero,
+          modifierFlags: .command,
+          timestamp: 0,
+          windowNumber: host.window.windowNumber,
+          context: nil,
+          characters: "\r",
+          charactersIgnoringModifiers: "\r",
+          isARepeat: false,
+          keyCode: 36
+        )
+      )
+      editorView.keyDown(with: keyEvent)
+      let mouseEvent = try #require(
+        NSEvent.mouseEvent(
           with: .leftMouseDown,
           location: clickPoint,
           modifierFlags: .command,
@@ -319,9 +312,8 @@
           clickCount: 1,
           pressure: 1
         )
-      {
-        editorView.mouseDown(with: mouseEvent)
-      }
+      )
+      editorView.mouseDown(with: mouseEvent)
 
       // Assert
       #expect(!menuActions.contains(NSSelectorFromString("openLinkAction:")))
@@ -393,6 +385,16 @@
         }
       }
       return nil
+    }
+
+    private static func expectedActivation() throws -> LinkActivation {
+      LinkActivation(
+        url: try #require(URL(string: "https://youtu.be/abc?t=754")),
+        rawURL: "https://youtu.be/abc?t=754",
+        displayText: "12:34",
+        paragraphIndex: 0,
+        range: 6..<11
+      )
     }
   }
 #endif

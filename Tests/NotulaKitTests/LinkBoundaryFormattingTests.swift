@@ -385,7 +385,7 @@ struct LinkBoundaryFormattingTests {
     #expect(leadingReloaded.document.paragraphs[0].content == leadingLine)
   }
 
-  @Test func toggleCode_CopyPasteUnselectedLinkText_PreservesLinkTarget() {
+  @Test func toggleCode_CopyPasteUnselectedLinkText_PreservesLinkTarget() throws {
     // Arrange
     let model = EditorModel(markdown: "前[資料](/a '題')後")
     let link = InlineStyle.link("/a", title: "題")
@@ -396,9 +396,9 @@ struct LinkBoundaryFormattingTests {
     model.toggle(.code)
     model.select(
       anchor: TextPosition(paragraph: 0, offset: 1), head: TextPosition(paragraph: 0, offset: 2))
-    let copied = model.selectedMarkdown()
+    let copied = try #require(model.selectedMarkdown())
     let target = EditorModel(markdown: "")
-    if let copied { target.insertMarkdown(copied) }
+    target.insertMarkdown(copied)
 
     // Assert
     #expect(copied == "[資](/a '題')")

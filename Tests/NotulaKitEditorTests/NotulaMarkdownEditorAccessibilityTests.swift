@@ -38,38 +38,35 @@
 
   @MainActor
   struct NotulaMarkdownEditorAccessibilityTests {
-    private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000901")!
+    private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x01))
 
-    @Test func editor_EditingUnwrappedParagraphs_UpdatesAccessibilityLinesAndRanges() {
+    @Test func editor_EditingUnwrappedParagraphs_UpdatesAccessibilityLinesAndRanges() throws {
       // Arrange
       let state = AccessibilityHostState(markdown: "alpha\nbeta\ngamma", documentID: Self.docID)
       let host = mount(AccessibilityHostView(state: state), width: 480)
       defer { host.window.orderOut(nil) }
-      let editorView = findEditorView(in: host.hosting)
-      let textClient = editorView as? NSTextInputClient
-      if let editorView {
-        host.window.makeFirstResponder(editorView)
-      }
+      let editorView = try #require(findEditorView(in: host.hosting))
+      let textClient = try #require(editorView as? NSTextInputClient)
+      host.window.makeFirstResponder(editorView)
 
       // Act
-      let initialLine0 = editorView?.accessibilityRange(forLine: 0)
-      let initialLine1 = editorView?.accessibilityRange(forLine: 1)
-      let initialLine2 = editorView?.accessibilityRange(forLine: 2)
-      let initialLineOfGamma = editorView?.accessibilityLine(for: 11)
-      editorView?.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
-      textClient?.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
-      let afterInsertLine0 = editorView?.accessibilityRange(forLine: 0)
-      let afterInsertLine2 = editorView?.accessibilityRange(forLine: 2)
-      let insertionLineAfterTyping = editorView?.accessibilityInsertionPointLineNumber()
-      editorView?.doCommand(by: #selector(NSResponder.insertNewline(_:)))
-      let insertionLineAfterNewline = editorView?.accessibilityInsertionPointLineNumber()
-      let lineCountAfterNewline = editorView?.accessibilityLine(for: 17)
-      editorView?.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
-      let insertionLineAfterDelete = editorView?.accessibilityInsertionPointLineNumber()
-      let finalLine2 = editorView?.accessibilityRange(forLine: 2)
+      let initialLine0 = editorView.accessibilityRange(forLine: 0)
+      let initialLine1 = editorView.accessibilityRange(forLine: 1)
+      let initialLine2 = editorView.accessibilityRange(forLine: 2)
+      let initialLineOfGamma = editorView.accessibilityLine(for: 11)
+      editorView.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+      textClient.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let afterInsertLine0 = editorView.accessibilityRange(forLine: 0)
+      let afterInsertLine2 = editorView.accessibilityRange(forLine: 2)
+      let insertionLineAfterTyping = editorView.accessibilityInsertionPointLineNumber()
+      editorView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      let insertionLineAfterNewline = editorView.accessibilityInsertionPointLineNumber()
+      let lineCountAfterNewline = editorView.accessibilityLine(for: 17)
+      editorView.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+      let insertionLineAfterDelete = editorView.accessibilityInsertionPointLineNumber()
+      let finalLine2 = editorView.accessibilityRange(forLine: 2)
 
       // Assert
-      #expect(editorView != nil)
       #expect(initialLine0 == NSRange(location: 0, length: 6))
       #expect(initialLine1 == NSRange(location: 6, length: 5))
       #expect(initialLine2 == NSRange(location: 11, length: 5))
@@ -115,34 +112,31 @@
       #expect(wideTailRange == NSRange(location: tailStart, length: 4))
     }
 
-    @Test func editor_ComposingMarkedText_UpdatesAccessibilityLineRangesAndInsertionLine() {
+    @Test func editor_ComposingMarkedText_UpdatesAccessibilityLineRangesAndInsertionLine() throws {
       // Arrange
       let state = AccessibilityHostState(markdown: "abc\ndef", documentID: Self.docID)
       let host = mount(AccessibilityHostView(state: state), width: 480)
       defer { host.window.orderOut(nil) }
-      let editorView = findEditorView(in: host.hosting)
-      let textClient = editorView as? NSTextInputClient
-      if let editorView {
-        host.window.makeFirstResponder(editorView)
-      }
-      editorView?.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+      let editorView = try #require(findEditorView(in: host.hosting))
+      let textClient = try #require(editorView as? NSTextInputClient)
+      host.window.makeFirstResponder(editorView)
+      editorView.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
 
       // Act
-      let line1BeforeMarked = editorView?.accessibilityRange(forLine: 1)
-      textClient?.setMarkedText(
+      let line1BeforeMarked = editorView.accessibilityRange(forLine: 1)
+      textClient.setMarkedText(
         "へんかん",
         selectedRange: NSRange(location: 4, length: 0),
         replacementRange: NSRange(location: NSNotFound, length: 0)
       )
-      let line0DuringMarked = editorView?.accessibilityRange(forLine: 0)
-      let line1DuringMarked = editorView?.accessibilityRange(forLine: 1)
-      let caretLineDuringMarked = editorView?.accessibilityInsertionPointLineNumber()
-      textClient?.insertText("変換", replacementRange: NSRange(location: NSNotFound, length: 0))
-      let line0AfterCommit = editorView?.accessibilityRange(forLine: 0)
-      let line1AfterCommit = editorView?.accessibilityRange(forLine: 1)
+      let line0DuringMarked = editorView.accessibilityRange(forLine: 0)
+      let line1DuringMarked = editorView.accessibilityRange(forLine: 1)
+      let caretLineDuringMarked = editorView.accessibilityInsertionPointLineNumber()
+      textClient.insertText("変換", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let line0AfterCommit = editorView.accessibilityRange(forLine: 0)
+      let line1AfterCommit = editorView.accessibilityRange(forLine: 1)
 
       // Assert
-      #expect(editorView != nil)
       #expect(line1BeforeMarked == NSRange(location: 4, length: 3))
       #expect(line0DuringMarked == NSRange(location: 0, length: 8))
       #expect(line1DuringMarked == NSRange(location: 8, length: 3))
@@ -151,7 +145,7 @@
       #expect(line1AfterCommit == NSRange(location: 6, length: 3))
     }
 
-    @Test func editor_TypingInLargeDocument_ReusesCachedParagraphLineStarts() {
+    @Test func editor_TypingInLargeDocument_ReusesCachedParagraphLineStarts() throws {
       // Arrange
       let paragraphCount = 600
       let lines = (0..<paragraphCount).map { String(format: "line-%04d", $0) }
@@ -159,27 +153,23 @@
       let state = AccessibilityHostState(markdown: markdown, documentID: Self.docID)
       let host = mount(AccessibilityHostView(state: state), width: 480)
       defer { host.window.orderOut(nil) }
-      let editorView = findEditorView(in: host.hosting)
-      let textClient = editorView as? NSTextInputClient
-      let layout = editorView.flatMap(extractLayout(from:))
-      if let editorView {
-        host.window.makeFirstResponder(editorView)
-      }
+      let editorView = try #require(findEditorView(in: host.hosting))
+      let textClient = try #require(editorView as? NSTextInputClient)
+      let layout = try #require(extractLayout(from: editorView))
+      host.window.makeFirstResponder(editorView)
       let lastLineStartBeforeEdit = (paragraphCount - 1) * 10
-      let initialLastLine = editorView?.accessibilityLine(for: lastLineStartBeforeEdit)
+      let initialLastLine = editorView.accessibilityLine(for: lastLineStartBeforeEdit)
 
       // Act
-      editorView?.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
-      textClient?.insertText("Z", replacementRange: NSRange(location: NSNotFound, length: 0))
-      let rebuiltBeforeAX = layout?.lastRebuilt ?? -1
-      let lastLineAfterEdit = editorView?.accessibilityLine(for: lastLineStartBeforeEdit + 1)
-      let lastRangeAfterEdit = editorView?.accessibilityRange(forLine: paragraphCount - 1)
-      let rebuiltAfterAX = layout?.lastRebuilt ?? -1
-      let liveCountAfterAX = layout?.liveLayoutCount ?? -1
+      editorView.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+      textClient.insertText("Z", replacementRange: NSRange(location: NSNotFound, length: 0))
+      let rebuiltBeforeAX = layout.lastRebuilt
+      let lastLineAfterEdit = editorView.accessibilityLine(for: lastLineStartBeforeEdit + 1)
+      let lastRangeAfterEdit = editorView.accessibilityRange(forLine: paragraphCount - 1)
+      let rebuiltAfterAX = layout.lastRebuilt
+      let liveCountAfterAX = layout.liveLayoutCount
 
       // Assert
-      #expect(editorView != nil)
-      #expect(layout != nil)
       #expect(initialLastLine == paragraphCount - 1)
       #expect(lastLineAfterEdit == paragraphCount - 1)
       #expect(lastRangeAfterEdit == NSRange(location: lastLineStartBeforeEdit + 1, length: 9))

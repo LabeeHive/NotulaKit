@@ -18,7 +18,7 @@
     init(markdown: String) {
       self.markdown = markdown
       session = NotulaEditorSession(
-        documentID: UUID(uuidString: "00000000-0000-0000-0000-000000000601")!)
+        documentID: UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x06, 0x01)))
     }
   }
 

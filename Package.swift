@@ -47,7 +47,8 @@ let package = Package(
     .executableTarget(
       name: "NotulaPlayground",
       dependencies: ["NotulaKit", "NotulaMarkdownKit", "NotulaKitAppKit", "NotulaMathKit"],
-      path: "Sources/NotulaPlayground"
+      path: "Sources/NotulaPlayground",
+      resources: [.process("Resources")]
     ),
     .executableTarget(
       name: "NotulaBench",

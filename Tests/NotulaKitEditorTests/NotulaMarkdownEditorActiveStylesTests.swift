@@ -37,7 +37,7 @@
 
   @MainActor
   struct NotulaMarkdownEditorActiveStylesTests {
-    private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000701")!
+    private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x01))
     private static let testedStyles: [InlineStyle] = [.bold, .italic, .strike, .highlight, .code]
 
     @Test func editor_MultiParagraphFullSelection_MatchesActiveStylesRegardlessOfDirection() {

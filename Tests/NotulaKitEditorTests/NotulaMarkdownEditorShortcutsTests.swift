@@ -45,7 +45,7 @@
 
   @MainActor
   struct NotulaMarkdownEditorShortcutsTests {
-    private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000709")!
+    private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x09))
 
     @Test func onRequestLink_CommandKWhenEditable_InvokesHandler() throws {
       // Arrange
@@ -87,9 +87,8 @@
 
       // Act
       let isEnabled = editorView.validateUserInterfaceItem(linkItem)
-      if let action = linkItem.action {
-        _ = editorView.perform(action, with: linkItem)
-      }
+      let action = try #require(linkItem.action)
+      _ = editorView.perform(action, with: linkItem)
 
       // Assert
       #expect(isEnabled)
@@ -266,9 +265,8 @@
       // Act
       let isEnabledBefore = editorView.validateUserInterfaceItem(highlightItem)
       let stateBefore = highlightItem.state
-      if let action = highlightItem.action {
-        _ = editorView.perform(action, with: highlightItem)
-      }
+      let action = try #require(highlightItem.action)
+      _ = editorView.perform(action, with: highlightItem)
       let isEnabledAfter = editorView.validateUserInterfaceItem(highlightItem)
       let stateAfter = highlightItem.state
       editorView.undo(nil)

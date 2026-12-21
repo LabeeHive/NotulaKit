@@ -518,12 +518,11 @@ public enum EditorInsertionCoordinator {
     var attachmentSources: [String] = []
     var isAllAttachments = true
     for item in flattened {
-      if case .attachment(let source) = item {
-        attachmentSources.append(source)
-      } else {
+      guard case .attachment(let source) = item else {
         isAllAttachments = false
         break
       }
+      attachmentSources.append(source)
     }
     if isAllAttachments {
       return insertAttachments(

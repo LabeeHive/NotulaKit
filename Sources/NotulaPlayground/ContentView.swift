@@ -156,9 +156,18 @@ struct ContentView: View {
       styleButton("</>", .code, help: "Code (⌘E)")
       iconButton("link", help: "Link (⌘K)") { controller.requestLink() }
       Divider().frame(height: 16)
-      Button("H1") { controller.setHeading(1) }.help("Heading 1 (⌥⌘1)")
-      Button("H2") { controller.setHeading(2) }.help("Heading 2 (⌥⌘2)")
-      Button("H3") { controller.setHeading(3) }.help("Heading 3 (⌥⌘3)")
+      Button(String(localized: "playground.toolbar.heading1", defaultValue: "H1")) {
+        controller.setHeading(1)
+      }
+      .help(String(localized: "playground.toolbar.heading1Help", defaultValue: "Heading 1 (⌥⌘1)"))
+      Button(String(localized: "playground.toolbar.heading2", defaultValue: "H2")) {
+        controller.setHeading(2)
+      }
+      .help(String(localized: "playground.toolbar.heading2Help", defaultValue: "Heading 2 (⌥⌘2)"))
+      Button(String(localized: "playground.toolbar.heading3", defaultValue: "H3")) {
+        controller.setHeading(3)
+      }
+      .help(String(localized: "playground.toolbar.heading3Help", defaultValue: "Heading 3 (⌥⌘3)"))
       Divider().frame(height: 16)
       iconButton("list.bullet", help: "Bulleted list") {
         controller.toggleList(ordered: false, task: false)
@@ -172,16 +181,23 @@ struct ContentView: View {
       iconButton("text.quote", help: "Quote") { controller.toggleQuote() }
       iconButton("tablecells", help: "Insert table (⌥⌘T)") { controller.insertTable() }
       Menu {
-        ForEach(AlertKind.allCases, id: \.self) { kind in
+        ForEach(AlertKind.allCases, id: \.rawValue) { kind in
           Button(kind.title) { controller.setAlert(kind) }
         }
       } label: {
         Image(systemName: "exclamationmark.bubble")
-          .accessibilityLabel("Alert")
+          .accessibilityLabel(
+            String(localized: "playground.toolbar.alert", defaultValue: "Alert")
+          )
       }
       .menuStyle(.borderlessButton)
       .fixedSize()
-      .help("Alert (GitHub's > [!NOTE] and friends)")
+      .help(
+        String(
+          localized: "playground.toolbar.alertHelp",
+          defaultValue: "Alert (GitHub's > [!NOTE] and friends)"
+        )
+      )
       iconButton("decrease.indent", help: "Decrease indent (⇧Tab)") { controller.indent(-1) }
       iconButton("increase.indent", help: "Increase indent (Tab)") { controller.indent(1) }
       Divider().frame(height: 16)
@@ -191,7 +207,7 @@ struct ContentView: View {
         .disabled(!controller.canRedo)
       Divider().frame(height: 16)
       Menu {
-        ForEach(ThemePreset.allCases, id: \.self) { preset in
+        ForEach(ThemePreset.allCases, id: \.rawValue) { preset in
           Button(preset.rawValue) { themePreset = preset }
         }
       } label: {
@@ -200,18 +216,29 @@ struct ContentView: View {
       }
       .menuStyle(.borderlessButton)
       .fixedSize()
-      .help("Editor theme")
+      .help(
+        String(localized: "playground.toolbar.editorThemeHelp", defaultValue: "Editor theme")
+      )
       Menu {
-        ForEach(Self.fontSizes, id: \.self) { size in
-          Button("\(Int(size)) pt") { bodyFontSize = size }
+        ForEach(Self.fontSizes, id: \.bitPattern) { size in
+          Button(
+            String(localized: "playground.toolbar.fontSizeOption", defaultValue: "\(Int(size)) pt")
+          ) { bodyFontSize = size }
         }
       } label: {
-        Text("\(Int(bodyFontSize)) pt")
-          .font(.caption.monospacedDigit())
+        Text(
+          String(
+            localized: "playground.toolbar.fontSizeValue",
+            defaultValue: "\(Int(bodyFontSize)) pt"
+          )
+        )
+        .font(.caption.monospacedDigit())
       }
       .menuStyle(.borderlessButton)
       .fixedSize()
-      .help("Body font size")
+      .help(
+        String(localized: "playground.toolbar.bodyFontSizeHelp", defaultValue: "Body font size")
+      )
       Spacer()
       findField
     }
@@ -222,11 +249,14 @@ struct ContentView: View {
 
   private var findField: some View {
     HStack(spacing: 4) {
-      TextField("Find", text: $controller.findQuery)
-        .textFieldStyle(.roundedBorder)
-        .frame(width: 160)
-        .focused($isFindFocused)
-        .onSubmit { controller.find() }
+      TextField(
+        String(localized: "playground.find.placeholder", defaultValue: "Find"),
+        text: $controller.findQuery
+      )
+      .textFieldStyle(.roundedBorder)
+      .frame(width: 160)
+      .focused($isFindFocused)
+      .onSubmit { controller.find() }
       iconButton("chevron.left", help: "Find previous (⇧⌘G)") { controller.find(backwards: true) }
       iconButton("chevron.right", help: "Find next (⌘G)") { controller.find() }
       Text(controller.findStatus)
@@ -239,17 +269,24 @@ struct ContentView: View {
   private var markdownPane: some View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 8) {
-        Text("Markdown (the exported text, editable)")
-          .lineLimit(1)
-          .font(.caption)
-          .foregroundStyle(.secondary)
+        Text(
+          String(
+            localized: "playground.markdown.title",
+            defaultValue: "Markdown (the exported text, editable)"
+          )
+        )
+        .lineLimit(1)
+        .font(.caption)
+        .foregroundStyle(.secondary)
         Spacer()
         Text(isUnchanged ? "Matches loaded text" : "Modified")
           .font(.caption)
           .foregroundStyle(isUnchanged ? .green : .orange)
-        Button("Revert") { library.revert() }
-          .controlSize(.small)
-          .disabled(isUnchanged)
+        Button(String(localized: "playground.markdown.revert", defaultValue: "Revert")) {
+          library.revert()
+        }
+        .controlSize(.small)
+        .disabled(isUnchanged)
       }
       .padding(8)
       TextEditor(text: currentMarkdown)
@@ -262,16 +299,34 @@ struct ContentView: View {
 
   private var statusBar: some View {
     HStack(spacing: 14) {
-      Text("Open \(format(controller.openMilliseconds)) ms")
       Text(
-        "Edit \(format(controller.metrics.modelMilliseconds + controller.metrics.layoutMilliseconds)) ms (model \(format(controller.metrics.modelMilliseconds)) / layout \(format(controller.metrics.layoutMilliseconds))) · export \(format(controller.metrics.exportMilliseconds)) ms"
+        String(
+          localized: "playground.status.open",
+          defaultValue: "Open \(format(controller.openMilliseconds)) ms"
+        )
       )
-      Text("Worst \(format(controller.worstMilliseconds)) ms")
+      Text(
+        String(
+          localized: "playground.status.edit",
+          defaultValue:
+            "Edit \(format(controller.metrics.modelMilliseconds + controller.metrics.layoutMilliseconds)) ms (model \(format(controller.metrics.modelMilliseconds)) / layout \(format(controller.metrics.layoutMilliseconds))) · export \(format(controller.metrics.exportMilliseconds)) ms"
+        )
+      )
+      Text(
+        String(
+          localized: "playground.status.worst",
+          defaultValue: "Worst \(format(controller.worstMilliseconds)) ms"
+        )
+      )
       Spacer()
       Text(controller.isRoundTripMatching ? "Round trip OK" : "Round trip differs")
         .foregroundStyle(controller.isRoundTripMatching ? Color.secondary : Color.red)
       Text(
-        "Edited lines \(controller.editedLines) / \(controller.paragraphCount) · history \(controller.historyDepth)"
+        String(
+          localized: "playground.status.editedLines",
+          defaultValue:
+            "Edited lines \(String(controller.editedLines)) / \(String(controller.paragraphCount)) · history \(String(controller.historyDepth))"
+        )
       )
     }
     .font(.caption.monospacedDigit())
@@ -308,26 +363,34 @@ struct ContentView: View {
 
   private func footnoteBanner(for activation: FootnoteActivation) -> some View {
     HStack(spacing: 10) {
-      Text("Footnote")
+      Text(String(localized: "playground.banner.footnote", defaultValue: "Footnote"))
         .font(.caption.weight(.semibold))
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
         .background(Color.accentColor.opacity(0.15), in: Capsule())
         .foregroundStyle(Color.accentColor)
-      Text("[^\(activation.identifier)] (line \(activation.paragraphIndex + 1))")
-        .font(.caption.monospaced())
-        .lineLimit(1)
-        .truncationMode(.middle)
-        .foregroundStyle(.primary)
+      Text(
+        String(
+          localized: "playground.banner.footnoteLocation",
+          defaultValue: "[^\(activation.identifier)] (line \(activation.paragraphIndex + 1))"
+        )
+      )
+      .font(.caption.monospaced())
+      .lineLimit(1)
+      .truncationMode(.middle)
+      .foregroundStyle(.primary)
       Spacer()
       Button {
         lastActivatedFootnote = nil
       } label: {
         Image(systemName: "xmark")
-          .accessibilityLabel("Close")
+          .contentShape(Rectangle())
+          .accessibilityLabel(
+            String(localized: "playground.banner.close", defaultValue: "Close")
+          )
       }
       .buttonStyle(.borderless)
-      .help("Close")
+      .help(String(localized: "playground.banner.close", defaultValue: "Close"))
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
@@ -352,10 +415,13 @@ struct ContentView: View {
         lastActivatedMath = nil
       } label: {
         Image(systemName: "xmark")
-          .accessibilityLabel("Close")
+          .contentShape(Rectangle())
+          .accessibilityLabel(
+            String(localized: "playground.banner.close", defaultValue: "Close")
+          )
       }
       .buttonStyle(.borderless)
-      .help("Close")
+      .help(String(localized: "playground.banner.close", defaultValue: "Close"))
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
@@ -364,13 +430,13 @@ struct ContentView: View {
 
   private func linkBanner(for activation: LinkActivation) -> some View {
     HStack(spacing: 10) {
-      Text("Link")
+      Text(String(localized: "playground.banner.link", defaultValue: "Link"))
         .font(.caption.weight(.semibold))
         .padding(.horizontal, 7)
         .padding(.vertical, 2)
         .background(Color.accentColor.opacity(0.15), in: Capsule())
         .foregroundStyle(Color.accentColor)
-      Text("\(activation.displayText) (\(activation.rawURL))")
+      Text(verbatim: "\(activation.displayText) (\(activation.rawURL))")
         .font(.caption.monospaced())
         .lineLimit(1)
         .truncationMode(.middle)
@@ -380,10 +446,13 @@ struct ContentView: View {
         lastActivatedLink = nil
       } label: {
         Image(systemName: "xmark")
-          .accessibilityLabel("Close")
+          .contentShape(Rectangle())
+          .accessibilityLabel(
+            String(localized: "playground.banner.close", defaultValue: "Close")
+          )
       }
       .buttonStyle(.borderless)
-      .help("Close")
+      .help(String(localized: "playground.banner.close", defaultValue: "Close"))
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
@@ -406,17 +475,25 @@ struct ContentView: View {
         .foregroundStyle(.primary)
       Spacer()
       if let url = openableURL(for: reference, provider: provider) {
-        Button("Open in Browser") { openURL(url) }
-          .controlSize(.small)
+        Button(
+          String(
+            localized: "playground.banner.openInBrowser",
+            defaultValue: "Open in Browser"
+          )
+        ) { openURL(url) }
+        .controlSize(.small)
       }
       Button {
         activeAttachment = nil
       } label: {
         Image(systemName: "xmark")
-          .accessibilityLabel("Close")
+          .contentShape(Rectangle())
+          .accessibilityLabel(
+            String(localized: "playground.banner.close", defaultValue: "Close")
+          )
       }
       .buttonStyle(.borderless)
-      .help("Close")
+      .help(String(localized: "playground.banner.close", defaultValue: "Close"))
     }
     .padding(.horizontal, 10)
     .padding(.vertical, 6)

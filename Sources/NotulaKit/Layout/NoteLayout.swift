@@ -852,13 +852,12 @@ public final class NoteLayout {
       paragraphIndex(atY: point.y - half),
       paragraphIndex(atY: point.y + half),
     ]
-    var checked: [Int] = []
+    var checked: Set<Int> = []
     checked.reserveCapacity(3)
     for position in candidates {
-      guard position >= 0, position < model.document.count, !checked.contains(position) else {
+      guard position >= 0, position < model.document.count, checked.insert(position).inserted else {
         continue
       }
-      checked.append(position)
       if let rect = headingFoldRect(forParagraph: position), rect.contains(point) {
         return position
       }

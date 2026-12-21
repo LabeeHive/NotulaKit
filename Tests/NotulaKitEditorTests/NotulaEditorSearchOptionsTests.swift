@@ -89,7 +89,7 @@ private final class StubSearchOptionsHost: EditorHostProtocol {
 
 @MainActor
 struct NotulaEditorSearchOptionsTests {
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-000000000701")!
+  private static let documentID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07, 0x01))
 
   @Test func searchProxy_CaseSensitiveAndWholeWordOptions_UpdatesOptionsHighlightsAndMatches() {
     // Arrange

@@ -146,11 +146,10 @@ public struct FrontmatterBlock: Equatable, Sendable {
     while end > substring.startIndex {
       let before = substring.index(before: end)
       let ch = substring[before]
-      if ch == " " || ch == "\t" || ch == "\r" {
-        end = before
-      } else {
+      guard ch == " " || ch == "\t" || ch == "\r" else {
         break
       }
+      end = before
     }
     return substring[..<end]
   }
@@ -159,11 +158,10 @@ public struct FrontmatterBlock: Equatable, Sendable {
     var start = substring.startIndex
     while start < substring.endIndex {
       let ch = substring[start]
-      if ch == " " || ch == "\t" || ch == "\r" {
-        start = substring.index(after: start)
-      } else {
+      guard ch == " " || ch == "\t" || ch == "\r" else {
         break
       }
+      start = substring.index(after: start)
     }
     return stripTrailingHorizontalWhitespace(substring[start...])
   }
@@ -175,11 +173,10 @@ public struct FrontmatterBlock: Equatable, Sendable {
     while end > units.startIndex {
       let before = units.index(before: end)
       let ch = units[before]
-      if ch == 0x20 || ch == 0x09 || ch == 0x0D {
-        end = before
-      } else {
+      guard ch == 0x20 || ch == 0x09 || ch == 0x0D else {
         break
       }
+      end = before
     }
     return units[..<end]
   }
@@ -188,11 +185,10 @@ public struct FrontmatterBlock: Equatable, Sendable {
     var start = units.startIndex
     while start < units.endIndex {
       let ch = units[start]
-      if ch == 0x20 || ch == 0x09 || ch == 0x0D {
-        start = units.index(after: start)
-      } else {
+      guard ch == 0x20 || ch == 0x09 || ch == 0x0D else {
         break
       }
+      start = units.index(after: start)
     }
     return stripTrailingHorizontalWhitespace(units[start...])
   }

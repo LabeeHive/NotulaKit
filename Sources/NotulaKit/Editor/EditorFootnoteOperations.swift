@@ -308,11 +308,8 @@ public enum EditorFootnoteOperations {
   private static func leadingHeaderIndent(in line: String) -> String {
     var count = 0
     for character in line {
-      if character == " " && count < 3 {
-        count += 1
-      } else {
-        break
-      }
+      guard character == " " && count < 3 else { break }
+      count += 1
     }
     return String(repeating: " ", count: count)
   }

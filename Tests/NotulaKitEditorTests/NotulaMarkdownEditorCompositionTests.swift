@@ -42,49 +42,47 @@
 
   @MainActor
   struct NotulaMarkdownEditorCompositionTests {
-    private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000601")!
+    private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x06, 0x01))
 
     @Test
     func
       editor_ReplacingSelectionWithIMEAfterDelay_SuppressesMidCompositionChangesAndUndoesInOneStep()
+      throws
     {
       // Arrange
       let initial = "前**選択**後"
       let state = CompositionHostState(markdown: initial, documentID: Self.docID)
       let host = mount(CompositionHostView(state: state))
       defer { host.window.orderOut(nil) }
-      let editorView = findEditorView(in: host.hosting)
-      let textClient = editorView as? NSTextInputClient
-      if let editorView {
-        host.window.makeFirstResponder(editorView)
-      }
-      editorView?.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
-      editorView?.doCommand(by: #selector(NSResponder.moveRight(_:)))
+      let editorView = try #require(findEditorView(in: host.hosting))
+      let textClient = try #require(editorView as? NSTextInputClient)
+      host.window.makeFirstResponder(editorView)
+      editorView.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+      editorView.doCommand(by: #selector(NSResponder.moveRight(_:)))
       for _ in 0..<2 {
-        editorView?.doCommand(by: #selector(NSResponder.moveRightAndModifySelection(_:)))
+        editorView.doCommand(by: #selector(NSResponder.moveRightAndModifySelection(_:)))
       }
       state.recordedChanges.removeAll()
 
       // Act
-      textClient?.setMarkedText(
+      textClient.setMarkedText(
         "へんかん",
         selectedRange: NSRange(location: 0, length: 4),
         replacementRange: NSRange(location: NSNotFound, length: 0)
       )
       let changesImmediatelyAfterMarked = state.recordedChanges
-      let hasMarkedDuringComposition = textClient?.hasMarkedText()
+      let hasMarkedDuringComposition = textClient.hasMarkedText()
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.7))
       let changesAfterDelayWhileMarked = state.recordedChanges
-      textClient?.insertText("変換", replacementRange: NSRange(location: NSNotFound, length: 0))
+      textClient.insertText("変換", replacementRange: NSRange(location: NSNotFound, length: 0))
       let changesAfterCommit = state.recordedChanges
       let markdownAfterCommit = state.markdown
-      editorView?.perform(NSSelectorFromString("undo:"), with: nil)
+      editorView.perform(NSSelectorFromString("undo:"), with: nil)
       let markdownAfterUndo = state.markdown
-      let selectedTextAfterUndo = editorView?.accessibilitySelectedText()
+      let selectedTextAfterUndo = editorView.accessibilitySelectedText()
       let stylesAfterUndo = state.session.selection?.activeStyles
 
       // Assert
-      #expect(editorView != nil)
       #expect(hasMarkedDuringComposition == true)
       #expect(changesImmediatelyAfterMarked.isEmpty)
       #expect(changesAfterDelayWhileMarked.isEmpty)
@@ -96,43 +94,41 @@
     }
 
     @Test func editor_ReplacingMultiParagraphSelectionWithIME_SuppressesChangesAndUndoesInOneStep()
+      throws
     {
       // Arrange
       let initial = "第一**段落**\n第二*段落*"
       let state = CompositionHostState(markdown: initial, documentID: Self.docID)
       let host = mount(CompositionHostView(state: state))
       defer { host.window.orderOut(nil) }
-      let editorView = findEditorView(in: host.hosting)
-      let textClient = editorView as? NSTextInputClient
-      if let editorView {
-        host.window.makeFirstResponder(editorView)
-      }
-      editorView?.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+      let editorView = try #require(findEditorView(in: host.hosting))
+      let textClient = try #require(editorView as? NSTextInputClient)
+      host.window.makeFirstResponder(editorView)
+      editorView.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
       for _ in 0..<2 {
-        editorView?.doCommand(by: #selector(NSResponder.moveRight(_:)))
+        editorView.doCommand(by: #selector(NSResponder.moveRight(_:)))
       }
       for _ in 0..<5 {
-        editorView?.doCommand(by: #selector(NSResponder.moveRightAndModifySelection(_:)))
+        editorView.doCommand(by: #selector(NSResponder.moveRightAndModifySelection(_:)))
       }
       state.recordedChanges.removeAll()
 
       // Act
-      textClient?.setMarkedText(
+      textClient.setMarkedText(
         "ちかん",
         selectedRange: NSRange(location: 0, length: 3),
         replacementRange: NSRange(location: NSNotFound, length: 0)
       )
       RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.7))
       let changesWhileMarked = state.recordedChanges
-      textClient?.unmarkText()
+      textClient.unmarkText()
       let changesAfterUnmark = state.recordedChanges
       let markdownAfterUnmark = state.markdown
-      editorView?.perform(NSSelectorFromString("undo:"), with: nil)
+      editorView.perform(NSSelectorFromString("undo:"), with: nil)
       let markdownAfterUndo = state.markdown
-      let selectedTextAfterUndo = editorView?.accessibilitySelectedText()
+      let selectedTextAfterUndo = editorView.accessibilitySelectedText()
 
       // Assert
-      #expect(editorView != nil)
       #expect(changesWhileMarked.isEmpty)
       #expect(changesAfterUnmark == ["第一ちかん*段落*"])
       #expect(markdownAfterUnmark == "第一ちかん*段落*")
@@ -143,36 +139,34 @@
     @Test
     func
       editor_CommittingMarkedTextWithNewline_SuppressesMidCompositionChangesAndNotifiesFinalText()
+      throws
     {
       // Arrange
       let initial = "前選択後"
       let state = CompositionHostState(markdown: initial, documentID: Self.docID)
       let host = mount(CompositionHostView(state: state))
       defer { host.window.orderOut(nil) }
-      let editorView = findEditorView(in: host.hosting)
-      let textClient = editorView as? NSTextInputClient
-      if let editorView {
-        host.window.makeFirstResponder(editorView)
-      }
-      editorView?.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
-      editorView?.doCommand(by: #selector(NSResponder.moveRight(_:)))
+      let editorView = try #require(findEditorView(in: host.hosting))
+      let textClient = try #require(editorView as? NSTextInputClient)
+      host.window.makeFirstResponder(editorView)
+      editorView.doCommand(by: #selector(NSResponder.moveToBeginningOfDocument(_:)))
+      editorView.doCommand(by: #selector(NSResponder.moveRight(_:)))
       for _ in 0..<2 {
-        editorView?.doCommand(by: #selector(NSResponder.moveRightAndModifySelection(_:)))
+        editorView.doCommand(by: #selector(NSResponder.moveRightAndModifySelection(_:)))
       }
       state.recordedChanges.removeAll()
 
       // Act
-      textClient?.setMarkedText(
+      textClient.setMarkedText(
         "変換",
         selectedRange: NSRange(location: 0, length: 2),
         replacementRange: NSRange(location: NSNotFound, length: 0)
       )
       let changesWhileMarked = state.recordedChanges
-      editorView?.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      editorView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
       let changesAfterNewline = state.recordedChanges
 
       // Assert
-      #expect(editorView != nil)
       #expect(changesWhileMarked.isEmpty)
       #expect(!changesAfterNewline.contains("前後"))
       #expect(state.markdown == "前変換\n後")

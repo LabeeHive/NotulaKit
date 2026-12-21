@@ -279,9 +279,14 @@ public final class NoteDocument {
       }
       let previous = first > 0 ? paragraphs[first - 1] : nil
       let next = last + 1 < paragraphs.count ? paragraphs[last + 1] : nil
-      let landing =
-        next.map { ModelPosition(id: $0.id, offset: 0) }
-        ?? ModelPosition(id: previous!.id, offset: previous!.length)
+      let landing: ModelPosition
+      if let next {
+        landing = ModelPosition(id: next.id, offset: 0)
+      } else if let previous {
+        landing = ModelPosition(id: previous.id, offset: previous.length)
+      } else {
+        throw ModelError("removeParagraphs: the document must keep a paragraph")
+      }
       removeAt(first, ids.count)
       let needsRefresh =
         removedDefinition || hasFollowingDefinitionCandidate(after: first - 1)
@@ -439,7 +444,7 @@ public final class NoteDocument {
   }
 
   private func requireUnused(_ id: Int) throws {
-    if byID[id] != nil { throw ModelError("id \(id) is in use") }
+    guard byID[id] == nil else { throw ModelError("id \(id) is in use") }
     if id >= nextID { nextID = id + 1 }
   }
 }

@@ -8,7 +8,7 @@ import Testing
 struct InlineParserScalingTests {
   static let goldenDigest: UInt64 = 3_278_784_344_629_313_172
 
-  @Test func parse_SeededRandomLines_MatchesRecordedDigest() {
+  @Test func parse_SeededRandomLines_MatchesRecordedDigest() throws {
     // Arrange
     var generator = SeededGenerator(seed: 2026_12_05)
     let alphabet = Array("**__~~``(())[]a b h t p s : / . 日 \\ ! < > w x".utf16)
@@ -19,7 +19,7 @@ struct InlineParserScalingTests {
       let length = Int.random(in: 0...40, using: &generator)
       var line: [UInt16] = []
       if Bool.random(using: &generator) { line += Array("https://a.b/".utf16) }
-      for _ in 0..<length { line.append(alphabet.randomElement(using: &generator)!) }
+      for _ in 0..<length { line.append(try #require(alphabet.randomElement(using: &generator))) }
       let result = InlineParser.parse(line)
       let rendered = "\(result.text)|\(result.spans)".replacingOccurrences(
         of: "NotulaKit.", with: "")

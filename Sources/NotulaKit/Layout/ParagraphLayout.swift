@@ -308,22 +308,27 @@ public final class ParagraphLayout {
     if let table = self.table, wrappedTable == nil {
       var tabs = table.tabStops(shift: shift) as CFArray
       let interval: CGFloat = 10_000
-      let style = withUnsafeBytes(of: &tabs) { tabsPointer in
+      let style: CTParagraphStyle? = withUnsafeBytes(of: &tabs) { tabsPointer in
         withUnsafeBytes(of: interval) { intervalPointer in
+          guard let tabsBase = tabsPointer.baseAddress,
+            let intervalBase = intervalPointer.baseAddress
+          else { return nil }
           let settings = [
             CTParagraphStyleSetting(
               spec: .tabStops, valueSize: MemoryLayout<CFArray>.size,
-              value: tabsPointer.baseAddress!),
+              value: tabsBase),
             CTParagraphStyleSetting(
               spec: .defaultTabInterval, valueSize: MemoryLayout<CGFloat>.size,
-              value: intervalPointer.baseAddress!),
+              value: intervalBase),
           ]
           return CTParagraphStyleCreate(settings, settings.count)
         }
       }
-      attributed.addAttribute(
-        kCTParagraphStyleAttributeName as NSAttributedString.Key, value: style,
-        range: NSRange(location: 0, length: attributed.length))
+      if let style {
+        attributed.addAttribute(
+          kCTParagraphStyleAttributeName as NSAttributedString.Key, value: style,
+          range: NSRange(location: 0, length: attributed.length))
+      }
     }
     codeRanges = styled.codes
     highlightRanges = styled.highlights
@@ -633,13 +638,19 @@ public final class ParagraphLayout {
   // MARK: Drawing
 
   func draw(in context: CGContext, origin: CGPoint, fullWidth: CGFloat) {
-    if isCollapsed { return }
+    guard !isCollapsed else { return }
     if let alert, quoteDepth > 0 {
       context.setFillColor(theme.alertColor(alert).copy(alpha: 0.07) ?? theme.codeBackground)
       context.fill(CGRect(x: origin.x, y: origin.y, width: fullWidth, height: height))
     }
     for level in 0..<quoteDepth {
-      context.setFillColor(level == 0 && alert != nil ? theme.alertColor(alert!) : theme.quoteBar)
+      let barColor =
+        if level == 0, let alert {
+          theme.alertColor(alert)
+        } else {
+          theme.quoteBar
+        }
+      context.setFillColor(barColor)
       context.fill(
         CGRect(x: origin.x + CGFloat(level) * 14, y: origin.y, width: 3, height: height))
     }

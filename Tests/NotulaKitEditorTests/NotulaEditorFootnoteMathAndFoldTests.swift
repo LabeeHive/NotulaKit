@@ -61,7 +61,7 @@
 
   @MainActor
   struct NotulaEditorFootnoteMathAndFoldTests {
-    private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000801")!
+    private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x01))
     private static let footnoteMarkdown = """
       See note[^ref-1] here
 
@@ -517,12 +517,12 @@
       model.setCaret(TextPosition(paragraph: 1, offset: 0))
       let expandedActions = try #require(editorView.accessibilityCustomActions())
       let collapseAction = try #require(expandedActions.first)
-      let isCollapseHandled = collapseAction.handler?() ?? false
+      let isCollapseHandled = invokeCustomAction(collapseAction)
       let isBodyCollapsedAfterAction = layout.isCollapsed(paragraphID: bodyID)
 
       let collapsedActions = try #require(editorView.accessibilityCustomActions())
       let expandAction = try #require(collapsedActions.first)
-      let isExpandHandled = expandAction.handler?() ?? false
+      let isExpandHandled = invokeCustomAction(expandAction)
       let isBodyExpandedAfterAction = !layout.isCollapsed(paragraphID: bodyID)
 
       // Assert
@@ -799,6 +799,18 @@
         }
       }
       return nil
+    }
+
+    private func invokeCustomAction(_ action: NSAccessibilityCustomAction) -> Bool {
+      if let handler = action.handler {
+        return handler()
+      }
+      guard let target = action.target as? NSObject, let selector = action.selector,
+        let imp = target.method(for: selector)
+      else { return false }
+      typealias Function = @convention(c) (AnyObject, Selector) -> Bool
+      let function = unsafeBitCast(imp, to: Function.self)
+      return function(target, selector)
     }
   }
 #endif

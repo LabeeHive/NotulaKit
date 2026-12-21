@@ -68,8 +68,11 @@ package enum InlineSpanNormalizer {
 
   private static func resolveContainers(_ spans: [InlineSpan]) -> [InlineSpan] {
     let codes = spans.filter { $0.style == .code }.map(\.range)
-    var links = spans.filter { if case .link = $0.style { return true } else { return false } }
-      .sorted { $0.range.lowerBound < $1.range.lowerBound }
+    var links = spans.filter {
+      guard case .link = $0.style else { return false }
+      return true
+    }
+    .sorted { $0.range.lowerBound < $1.range.lowerBound }
     var keptLinks: [InlineSpan] = []
     for link in links {
       guard let trimmedRange = trimLinkRange(link.range, against: codes) else {

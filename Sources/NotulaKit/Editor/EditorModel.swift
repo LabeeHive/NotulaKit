@@ -1396,8 +1396,9 @@ extension EditorModel {
     }
     var previous = position.paragraph - 1
     if isDelimiter(previous) { previous -= 1 }
-    if previous >= 0, document.paragraphs[previous].content.block.kind.isTableCells {
-      let last = TableCellLayout.cellRanges(document.paragraphs[previous].content.text).last!
+    if previous >= 0, document.paragraphs[previous].content.block.kind.isTableCells,
+      let last = TableCellLayout.cellRanges(document.paragraphs[previous].content.text).last
+    {
       select(
         anchor: TextPosition(paragraph: previous, offset: last.lowerBound),
         head: TextPosition(paragraph: previous, offset: last.upperBound))

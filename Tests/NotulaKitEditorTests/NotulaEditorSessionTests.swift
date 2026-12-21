@@ -107,8 +107,8 @@ private final class StubEditorHost: EditorHostProtocol {
 
 @MainActor
 struct NotulaEditorSessionTests {
-  private static let docOneID = UUID(uuidString: "00000000-0000-0000-0000-000000000201")!
-  private static let docTwoID = UUID(uuidString: "00000000-0000-0000-0000-000000000202")!
+  private static let docOneID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x01))
+  private static let docTwoID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x02))
 
   @Test func session_TwoIndependentDocumentsAndDetach_NeverCrossContaminates() {
     // Arrange

@@ -196,13 +196,12 @@ public enum FootnoteSyntax {
       if previous == 0x0A || previous == 0x0D {
         return spaces <= 3
       }
-      if previous == 0x20 {
-        spaces += 1
-        if spaces > 3 { return false }
-        cursor -= 1
-      } else {
+      guard previous == 0x20 else {
         return false
       }
+      spaces += 1
+      if spaces > 3 { return false }
+      cursor -= 1
     }
     return spaces <= 3
   }

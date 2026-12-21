@@ -3,12 +3,13 @@ import NotulaKit
 import SwiftUI
 
 @main
+@MainActor
 enum Main {
   static func main() {
     let arguments = CommandLine.arguments
     if let index = arguments.firstIndex(of: "--selftest") {
       let directory = index + 1 < arguments.count ? arguments[index + 1] : "."
-      MainActor.assumeIsolated { SelfTest.run(outputDirectory: directory) }
+      SelfTest.run(outputDirectory: directory)
       return
     }
     PlaygroundApp.main()
@@ -16,14 +17,6 @@ enum Main {
 }
 
 private struct PlaygroundApp: App {
-  var body: some Scene {
-    WindowGroup("NotulaKit Playground") {
-      ContentView()
-        .frame(minWidth: 900, minHeight: 560)
-    }
-    .commands { EditorCommands() }
-  }
-
   init() {
     NSApplication.shared.setActivationPolicy(.regular)
     NSApplication.shared.activate()
@@ -38,6 +31,14 @@ private struct PlaygroundApp: App {
       }
     }
   }
+
+  var body: some Scene {
+    WindowGroup("NotulaKit Playground") {
+      ContentView()
+        .frame(minWidth: 900, minHeight: 560)
+    }
+    .commands { EditorCommands() }
+  }
 }
 
 private struct EditorCommands: Commands {
@@ -46,57 +47,109 @@ private struct EditorCommands: Commands {
 
   var body: some Commands {
     CommandGroup(replacing: .newItem) {
-      Button("Open Markdown File…") { library?.openFile() }
-        .keyboardShortcut("o")
-      Button("Open Markdown from Clipboard") { library?.openClipboard(from: NSPasteboard.general) }
-        .keyboardShortcut("v", modifiers: [.command, .control])
+      Button(
+        String(localized: "playground.menu.openMarkdownFile", defaultValue: "Open Markdown File…")
+      ) { library?.openFile() }
+      .keyboardShortcut("o")
+      Button(
+        String(
+          localized: "playground.menu.openMarkdownClipboard",
+          defaultValue: "Open Markdown from Clipboard"
+        )
+      ) { library?.openClipboard(from: NSPasteboard.general) }
+      .keyboardShortcut("v", modifiers: [.command, .control])
       Divider()
-      Button("Save as Markdown…") {
+      Button(
+        String(localized: "playground.menu.saveAsMarkdown", defaultValue: "Save as Markdown…")
+      ) {
         if let controller { library?.saveFile(flushing: controller) }
       }
       .keyboardShortcut("s")
-      Button("Revert to Loaded Text") { library?.revert() }
+      Button(
+        String(
+          localized: "playground.menu.revertToLoadedText",
+          defaultValue: "Revert to Loaded Text"
+        )
+      ) { library?.revert() }
     }
     CommandGroup(after: .pasteboard) {
-      Button("Paste as Plain Text") {
+      Button(
+        String(localized: "playground.menu.pasteAsPlainText", defaultValue: "Paste as Plain Text")
+      ) {
         NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: nil, from: nil)
       }
       .keyboardShortcut("v", modifiers: [.command, .option, .shift])
     }
     CommandGroup(after: .textEditing) {
-      Button("Find") { controller?.requestFind() }
-        .keyboardShortcut("f")
-      Button("Find Next") { controller?.find() }
-        .keyboardShortcut("g")
-      Button("Find Previous") { controller?.find(backwards: true) }
-        .keyboardShortcut("g", modifiers: [.command, .shift])
+      Button(String(localized: "playground.menu.find", defaultValue: "Find")) {
+        controller?.requestFind()
+      }
+      .keyboardShortcut("f")
+      Button(String(localized: "playground.menu.findNext", defaultValue: "Find Next")) {
+        controller?.find()
+      }
+      .keyboardShortcut("g")
+      Button(String(localized: "playground.menu.findPrevious", defaultValue: "Find Previous")) {
+        controller?.find(backwards: true)
+      }
+      .keyboardShortcut("g", modifiers: [.command, .shift])
     }
     CommandMenu("Format") {
-      Button("Bold") { controller?.toggle(.bold) }.keyboardShortcut("b")
-      Button("Italic") { controller?.toggle(.italic) }.keyboardShortcut("i")
-      Button("Strikethrough") { controller?.toggle(.strike) }
-        .keyboardShortcut("x", modifiers: [.command, .shift])
-      Button("Code") { controller?.toggle(.code) }.keyboardShortcut("e")
-      Button("Link…") { controller?.requestLink() }.keyboardShortcut("k")
+      Button(String(localized: "playground.menu.bold", defaultValue: "Bold")) {
+        controller?.toggle(.bold)
+      }
+      .keyboardShortcut("b")
+      Button(String(localized: "playground.menu.italic", defaultValue: "Italic")) {
+        controller?.toggle(.italic)
+      }
+      .keyboardShortcut("i")
+      Button(String(localized: "playground.menu.strikethrough", defaultValue: "Strikethrough")) {
+        controller?.toggle(.strike)
+      }
+      .keyboardShortcut("x", modifiers: [.command, .shift])
+      Button(String(localized: "playground.menu.code", defaultValue: "Code")) {
+        controller?.toggle(.code)
+      }
+      .keyboardShortcut("e")
+      Button(String(localized: "playground.menu.link", defaultValue: "Link…")) {
+        controller?.requestLink()
+      }
+      .keyboardShortcut("k")
       Divider()
-      Button("Heading 1") { controller?.setHeading(1) }.keyboardShortcut(
-        "1", modifiers: [.command, .option])
-      Button("Heading 2") { controller?.setHeading(2) }.keyboardShortcut(
-        "2", modifiers: [.command, .option])
-      Button("Heading 3") { controller?.setHeading(3) }.keyboardShortcut(
-        "3", modifiers: [.command, .option])
-      Button("Bulleted List") { controller?.toggleList(ordered: false, task: false) }
-        .keyboardShortcut("8", modifiers: [.command, .shift])
-      Button("Numbered List") { controller?.toggleList(ordered: true, task: false) }
-        .keyboardShortcut("7", modifiers: [.command, .shift])
-      Button("Task List") { controller?.toggleList(ordered: false, task: true) }
-        .keyboardShortcut("l", modifiers: [.command, .shift])
-      Button("Quote") { controller?.toggleQuote() }
-        .keyboardShortcut("'", modifiers: [.command, .shift])
-      Button("Insert Table") { controller?.insertTable() }
-        .keyboardShortcut("t", modifiers: [.command, .option])
-      Menu("Alert") {
-        ForEach(AlertKind.allCases, id: \.self) { kind in
+      Button(String(localized: "playground.menu.heading1", defaultValue: "Heading 1")) {
+        controller?.setHeading(1)
+      }
+      .keyboardShortcut("1", modifiers: [.command, .option])
+      Button(String(localized: "playground.menu.heading2", defaultValue: "Heading 2")) {
+        controller?.setHeading(2)
+      }
+      .keyboardShortcut("2", modifiers: [.command, .option])
+      Button(String(localized: "playground.menu.heading3", defaultValue: "Heading 3")) {
+        controller?.setHeading(3)
+      }
+      .keyboardShortcut("3", modifiers: [.command, .option])
+      Button(String(localized: "playground.menu.bulletedList", defaultValue: "Bulleted List")) {
+        controller?.toggleList(ordered: false, task: false)
+      }
+      .keyboardShortcut("8", modifiers: [.command, .shift])
+      Button(String(localized: "playground.menu.numberedList", defaultValue: "Numbered List")) {
+        controller?.toggleList(ordered: true, task: false)
+      }
+      .keyboardShortcut("7", modifiers: [.command, .shift])
+      Button(String(localized: "playground.menu.taskList", defaultValue: "Task List")) {
+        controller?.toggleList(ordered: false, task: true)
+      }
+      .keyboardShortcut("l", modifiers: [.command, .shift])
+      Button(String(localized: "playground.menu.quote", defaultValue: "Quote")) {
+        controller?.toggleQuote()
+      }
+      .keyboardShortcut("'", modifiers: [.command, .shift])
+      Button(String(localized: "playground.menu.insertTable", defaultValue: "Insert Table")) {
+        controller?.insertTable()
+      }
+      .keyboardShortcut("t", modifiers: [.command, .option])
+      Menu(String(localized: "playground.menu.alert", defaultValue: "Alert")) {
+        ForEach(AlertKind.allCases, id: \.rawValue) { kind in
           Button(kind.title) { controller?.setAlert(kind) }
         }
       }

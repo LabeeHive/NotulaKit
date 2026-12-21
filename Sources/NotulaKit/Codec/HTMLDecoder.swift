@@ -229,7 +229,8 @@ public struct HTMLDecoder: Sendable {
       default:
         break
       }
-      for style in cssInlineStyles(fromProperties: css) where !styles.contains(style) {
+      var seen = Set(styles)
+      for style in cssInlineStyles(fromProperties: css) where seen.insert(style).inserted {
         styles.append(style)
       }
       return styles
@@ -796,11 +797,8 @@ public struct HTMLDecoder: Sendable {
       case .text(let text):
         if !isAllHTMLWhitespace(text) { return false }
       case .element(let element):
-        if element.tag == "br" {
-          breakCount += 1
-        } else {
-          return false
-        }
+        guard element.tag == "br" else { return false }
+        breakCount += 1
       }
     }
     return breakCount == 1
@@ -822,11 +820,8 @@ public struct HTMLDecoder: Sendable {
       case .text(let text):
         if !isAllHTMLWhitespace(text) { return nil }
       case .element(let childElement):
-        if childElement.tag == "code", found == nil {
-          found = childElement
-        } else {
-          return nil
-        }
+        guard childElement.tag == "code", found == nil else { return nil }
+        found = childElement
       }
     }
     return found

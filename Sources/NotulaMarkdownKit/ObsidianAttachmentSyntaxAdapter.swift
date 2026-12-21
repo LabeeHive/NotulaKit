@@ -30,12 +30,11 @@ public struct ObsidianAttachmentSyntaxAdapter: AttachmentSyntaxAdapterProtocol {
       return Array("![[\(reference.source)|\(rawOptions)]]".utf16)
     }
     if let size = reference.sizeHint, let width = size.width.flatMap(AttachmentSizeHint.dimension) {
-      if let heightValue = size.height {
-        if let height = AttachmentSizeHint.dimension(heightValue) {
-          return Array("![[\(reference.source)|\(width)x\(height)]]".utf16)
-        }
-      } else {
+      guard let heightValue = size.height else {
         return Array("![[\(reference.source)|\(width)]]".utf16)
+      }
+      if let height = AttachmentSizeHint.dimension(heightValue) {
+        return Array("![[\(reference.source)|\(width)x\(height)]]".utf16)
       }
     }
     if !reference.alt.isEmpty {

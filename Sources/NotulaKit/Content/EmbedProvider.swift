@@ -94,13 +94,10 @@ public enum EmbedProvider: Hashable, Sendable {
         path = components.path
       } else {
         let stripped = stripQueryAndFragment(trimmed)
-        if let schemeEnd = stripped.range(of: "://"),
+        guard let schemeEnd = stripped.range(of: "://"),
           let pathStart = stripped[schemeEnd.upperBound...].firstIndex(of: "/")
-        {
-          path = String(stripped[pathStart...])
-        } else {
-          return nil
-        }
+        else { return nil }
+        path = String(stripped[pathStart...])
       }
     } else {
       path = stripQueryAndFragment(trimmed)

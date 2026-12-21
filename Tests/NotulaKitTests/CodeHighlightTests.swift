@@ -134,7 +134,7 @@ struct CodeHighlightTests {
 
   private final class StubStyledCodeHighlighter: CodeHighlighterProtocol {
     let spans: [CodeHighlightSpan]
-    var blockCallCount = 0
+    private(set) var blockCallCount = 0
 
     init(spans: [CodeHighlightSpan]) {
       self.spans = spans

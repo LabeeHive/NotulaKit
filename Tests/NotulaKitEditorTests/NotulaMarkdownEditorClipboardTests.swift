@@ -34,7 +34,7 @@
 
   @MainActor
   struct NotulaMarkdownEditorClipboardTests {
-    private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000501")!
+    private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x01))
     private static let markdownType = NSPasteboard.PasteboardType("jp.labee.NotulaKit.markdown")
 
     @Test func editor_CopyAndCutRichSelection_WritesPlainTextAndRestoresMarkdownOnPaste() throws {

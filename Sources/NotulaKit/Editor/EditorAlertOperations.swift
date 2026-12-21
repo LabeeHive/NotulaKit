@@ -257,11 +257,8 @@ public enum EditorAlertOperations {
     var cursor = line.startIndex
     while cursor < line.endIndex {
       let character = line[cursor]
-      if character == " " || character == "\t" || character == ">" {
-        cursor = line.index(after: cursor)
-      } else {
-        break
-      }
+      guard character == " " || character == "\t" || character == ">" else { break }
+      cursor = line.index(after: cursor)
     }
     return String(line[cursor...])
   }

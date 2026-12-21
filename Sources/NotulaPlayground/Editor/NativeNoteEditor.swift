@@ -5,11 +5,21 @@ import NotulaMarkdownKit
 import SwiftUI
 
 struct NativeNoteEditor: NSViewRepresentable {
-  final class Coordinator {
+  @MainActor
+  final class Coordinator: NSObject {
     var documentID: String
-    var observer: NSObjectProtocol?
 
-    init(documentID: String) { self.documentID = documentID }
+    init(documentID: String) {
+      self.documentID = documentID
+      super.init()
+    }
+
+    @objc func contentViewFrameDidChange(_ notification: Notification) {
+      guard let clipView = notification.object as? NSClipView,
+        let textView = clipView.documentView as? NoteTextView
+      else { return }
+      textView.widthDidChange(clipView.bounds.width)
+    }
   }
 
   private static var defaultAttachmentAdapters: [any AttachmentSyntaxAdapterProtocol] {
@@ -121,16 +131,12 @@ struct NativeNoteEditor: NSViewRepresentable {
     scrollView.drawsBackground = false
     scrollView.documentView = textView
     scrollView.contentView.postsFrameChangedNotifications = true
-    context.coordinator.observer = NotificationCenter.default.addObserver(
-      forName: NSView.frameDidChangeNotification, object: scrollView.contentView, queue: .main
-    ) { [weak scrollView] _ in
-      MainActor.assumeIsolated {
-        guard let scrollView, let textView = scrollView.documentView as? NoteTextView else {
-          return
-        }
-        textView.widthDidChange(scrollView.contentView.bounds.width)
-      }
-    }
+    NotificationCenter.default.addObserver(
+      context.coordinator,
+      selector: #selector(Coordinator.contentViewFrameDidChange(_:)),
+      name: NSView.frameDidChangeNotification,
+      object: scrollView.contentView
+    )
     wire(textView)
     controller.openMilliseconds = (clock.now - start).milliseconds
     controller.refresh()
@@ -174,7 +180,11 @@ struct NativeNoteEditor: NSViewRepresentable {
     textView?.onLinkActivate = nil
     textView?.onFootnoteActivate = nil
     textView?.onMathActivate = nil
-    if let observer = coordinator.observer { NotificationCenter.default.removeObserver(observer) }
+    NotificationCenter.default.removeObserver(
+      coordinator,
+      name: NSView.frameDidChangeNotification,
+      object: scrollView.contentView
+    )
   }
 
   private func wire(_ textView: NoteTextView) {

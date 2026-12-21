@@ -83,9 +83,9 @@ private final class StubKeyInterceptHost: EditorHostProtocol {
 
 @MainActor
 struct NotulaEditorKeyInterceptTests {
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-000000000901")!
+  private static let documentID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x01))
   private static let baselineDocumentID = UUID(
-    uuidString: "00000000-0000-0000-0000-000000000902")!
+    uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x02))
 
   @Test func session_TypingSlashOnEmptyParagraph_UpdatesContextAndFiresCallbackOnlyOnChange() {
     // Arrange
@@ -204,7 +204,9 @@ struct NotulaEditorKeyInterceptTests {
   }
 
   #if os(macOS)
-    @Test func appKitHost_AllInterceptedKeysWhenConsumed_LeavesDocumentCaretAndUndoUnchanged() {
+    @Test func appKitHost_AllInterceptedKeysWhenConsumed_LeavesDocumentCaretAndUndoUnchanged()
+      throws
+    {
       // Arrange
       let source = "first line\nsecond line\nthird line"
       let (window, textView) = makeMountedTextView(markdown: source)
@@ -224,39 +226,37 @@ struct NotulaEditorKeyInterceptTests {
       }
 
       // Act
-      let allCases: [(EditorInterceptedKey, NSEvent?)] = [
-        (.upArrow, makeKeyEvent(key: .upArrow, window: window)),
-        (.downArrow, makeKeyEvent(key: .downArrow, window: window)),
-        (.leftArrow, makeKeyEvent(key: .leftArrow, window: window)),
-        (.rightArrow, makeKeyEvent(key: .rightArrow, window: window)),
-        (.returnKey, makeKeyEvent(key: .returnKey, window: window)),
-        (.escape, makeKeyEvent(key: .escape, window: window)),
-        (.tab, makeKeyEvent(key: .tab, window: window)),
-        (.shiftTab, makeKeyEvent(key: .shiftTab, window: window)),
+      let allCases: [NSEvent] = [
+        try #require(makeKeyEvent(key: .upArrow, window: window)),
+        try #require(makeKeyEvent(key: .downArrow, window: window)),
+        try #require(makeKeyEvent(key: .leftArrow, window: window)),
+        try #require(makeKeyEvent(key: .rightArrow, window: window)),
+        try #require(makeKeyEvent(key: .returnKey, window: window)),
+        try #require(makeKeyEvent(key: .escape, window: window)),
+        try #require(makeKeyEvent(key: .tab, window: window)),
+        try #require(makeKeyEvent(key: .shiftTab, window: window)),
       ]
-      for (_, event) in allCases {
-        if let event {
-          textView.keyDown(with: event)
-        }
+      for event in allCases {
+        textView.keyDown(with: event)
       }
       let caretAfterIntercepted = textView.model.caret
       let plainTextAfterIntercepted = textView.model.plainText()
       let depthAfterIntercepted = textView.model.history.depth
 
-      if let shiftRight = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: [.shift, .numericPad, .function],
-        timestamp: 0,
-        windowNumber: window.windowNumber,
-        context: nil,
-        characters: "\u{F703}",
-        charactersIgnoringModifiers: "\u{F703}",
-        isARepeat: false,
-        keyCode: 124)
-      {
-        textView.keyDown(with: shiftRight)
-      }
+      let shiftRight = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown,
+          location: .zero,
+          modifierFlags: [.shift, .numericPad, .function],
+          timestamp: 0,
+          windowNumber: window.windowNumber,
+          context: nil,
+          characters: "\u{F703}",
+          charactersIgnoringModifiers: "\u{F703}",
+          isARepeat: false,
+          keyCode: 124)
+      )
+      textView.keyDown(with: shiftRight)
       let hasSelectionAfterShiftRight = textView.model.selection != nil
 
       // Assert
