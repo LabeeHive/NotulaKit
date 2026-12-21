@@ -25,6 +25,10 @@ import NotulaKit
       get { view?.onBridgeStateChange }
       set { view?.onBridgeStateChange = newValue }
     }
+    var onMetrics: ((EditMetrics) -> Void)? {
+      get { view?.onBridgeMetrics }
+      set { view?.onBridgeMetrics = newValue }
+    }
     var onBeforePaste: ((String?, TextPosition) -> Bool)? {
       get { view?.onBeforePaste }
       set { view?.onBeforePaste = newValue }
@@ -96,6 +100,10 @@ import NotulaKit
     var onStateChange: (() -> Void)? {
       get { view?.onBridgeStateChange }
       set { view?.onBridgeStateChange = newValue }
+    }
+    var onMetrics: ((EditMetrics) -> Void)? {
+      get { view?.onBridgeMetrics }
+      set { view?.onBridgeMetrics = newValue }
     }
     var onBeforePaste: ((String?, TextPosition) -> Bool)? {
       get { view?.onBeforePaste }

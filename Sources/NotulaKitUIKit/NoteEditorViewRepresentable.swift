@@ -19,6 +19,9 @@
     private var codeHighlighter: (any CodeHighlighterProtocol)?
     private var mathRenderer: (any MathRendererProtocol)?
     private var theme: NoteTheme?
+    private var localization: EditorLocalization = .default
+    private var exportStrategy: EditorExportStrategy = .immediate
+    private var metricsHandler: ((EditMetrics) -> Void)?
     private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
     private var linkActivateHandler: ((LinkActivation) -> Bool)?
     private var footnoteActivateHandler: ((FootnoteActivation) -> Bool)?
@@ -65,6 +68,24 @@
     package func noteTheme(_ theme: NoteTheme?) -> Self {
       var copy = self
       copy.theme = theme
+      return copy
+    }
+
+    package func editorLocalization(_ localization: EditorLocalization) -> Self {
+      var copy = self
+      copy.localization = localization
+      return copy
+    }
+
+    package func exportStrategy(_ strategy: EditorExportStrategy) -> Self {
+      var copy = self
+      copy.exportStrategy = strategy
+      return copy
+    }
+
+    package func onMetrics(_ handler: ((EditMetrics) -> Void)?) -> Self {
+      var copy = self
+      copy.metricsHandler = handler
       return copy
     }
 
@@ -158,9 +179,11 @@
       if let editor = scrollView as? NoteEditorView {
         coordinator.onViewDetach?(editor)
         editor.onBridgeStateChange = nil
+        editor.onBridgeMetrics = nil
         editor.onBeforePaste = nil
         editor.onInterceptKey = nil
         editor.onMarkdownChange = nil
+        editor.onMetrics = nil
         editor.onAttachmentActivate = nil
         editor.onLinkActivate = nil
         editor.onFootnoteActivate = nil
@@ -179,6 +202,9 @@
       editor.codeHighlighter = codeHighlighter
       editor.mathRenderer = mathRenderer
       editor.customTheme = theme
+      editor.localization = localization
+      editor.exportStrategy = exportStrategy
+      editor.onMetrics = metricsHandler
       editor.onAttachmentActivate = attachmentActivateHandler
       editor.onLinkActivate = linkActivateHandler
       editor.onFootnoteActivate = footnoteActivateHandler

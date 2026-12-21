@@ -24,6 +24,9 @@ public struct NotulaMarkdownEditor: View {
   private var codeHighlighter: (any CodeHighlighterProtocol)?
   private var mathRenderer: (any MathRendererProtocol)?
   private var theme: NoteTheme?
+  private var localization: EditorLocalization = .default
+  private var exportStrategy: EditorExportStrategy = .immediate
+  private var metricsHandler: ((EditMetrics) -> Void)?
   private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
   private var linkActivateHandler: ((LinkActivation) -> Bool)?
   private var footnoteActivateHandler: ((FootnoteActivation) -> Bool)?
@@ -49,6 +52,9 @@ public struct NotulaMarkdownEditor: View {
       .codeHighlighter(codeHighlighter)
       .mathRenderer(mathRenderer)
       .noteTheme(theme)
+      .editorLocalization(localization)
+      .exportStrategy(exportStrategy)
+      .onMetrics(metricsHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
       }
@@ -81,6 +87,9 @@ public struct NotulaMarkdownEditor: View {
       .codeHighlighter(codeHighlighter)
       .mathRenderer(mathRenderer)
       .noteTheme(theme)
+      .editorLocalization(localization)
+      .exportStrategy(exportStrategy)
+      .onMetrics(metricsHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
       }
@@ -155,6 +164,24 @@ public struct NotulaMarkdownEditor: View {
   public func noteTheme(_ theme: NoteTheme?) -> Self {
     var copy = self
     copy.theme = theme
+    return copy
+  }
+
+  public func editorLocalization(_ localization: EditorLocalization?) -> Self {
+    var copy = self
+    copy.localization = localization ?? .default
+    return copy
+  }
+
+  public func exportStrategy(_ strategy: EditorExportStrategy) -> Self {
+    var copy = self
+    copy.exportStrategy = strategy
+    return copy
+  }
+
+  public func onMetrics(_ handler: ((EditMetrics) -> Void)?) -> Self {
+    var copy = self
+    copy.metricsHandler = handler
     return copy
   }
 

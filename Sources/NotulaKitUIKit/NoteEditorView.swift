@@ -34,15 +34,30 @@
       }
     }
     public private(set) var lastEditMilliseconds = 0.0
+    private(set) var metrics = EditMetrics()
     public private(set) var annotations = TextAnnotations()
     public var onEdit: (() -> Void)?
     public var onMarkdownChange: ((String) -> Void)?
+    public var onMetrics: ((EditMetrics) -> Void)?
+    package var onBridgeMetrics: ((EditMetrics) -> Void)?
     public var onAttachmentActivate: ((AttachmentReference) -> Void)?
     public var onLinkActivate: ((LinkActivation) -> Bool)?
     public var onFootnoteActivate: ((FootnoteActivation) -> Bool)?
     public var onMathActivate: ((EditorMathTarget) -> Bool)?
     public var onRequestLink: (() -> Void)?
     public var bridgeDocumentID: UUID
+    public var localization: EditorLocalization = .default {
+      didSet {
+        applyDefaultAccessibilityLocalization()
+      }
+    }
+    public var exportStrategy: EditorExportStrategy = .immediate {
+      didSet {
+        if isExportingImmediately, pendingExport != nil {
+          flushExport()
+        }
+      }
+    }
     public var isReadOnly = false {
       didSet {
         guard isReadOnly != oldValue else { return }
@@ -79,6 +94,12 @@
       }
     }
     private var lastMarkdown: String
+    private var defaultAccessibilityLabel: String?
+    private var defaultAccessibilityHint: String?
+    private var isInsideEdit = false
+    private var pendingExport: Task<Void, Never>?
+    private var exportedRevision = 0
+    private let markdownExporter = IncrementalMarkdownExporter()
     private let contentLayer = CALayer()
     private let caretLayer = CALayer()
     private let textChecker = UITextChecker()
@@ -149,10 +170,11 @@
     public var beginningOfDocument: UITextPosition { NoteTextPosition(0) }
     public var endOfDocument: UITextPosition { NoteTextPosition(model.linearLength) }
     public var exportedMarkdown: String {
-      let codec = GFMMarkdownCodec(attachmentAdapters: attachmentAdapters)
-      return codec.encode(
-        attachmentResizer.committedContents(in: model.document),
-        metadata: DefaultDocumentMetadata(lineEnding: model.document.lineEnding))
+      markdownExporter.export(
+        document: model.document,
+        contents: attachmentResizer.hasActivePreview
+          ? attachmentResizer.committedContents(in: model.document) : nil,
+        attachmentAdapters: attachmentAdapters)
     }
     public var caretFrame: CGRect { layout.caretRect(model.displayCaret) }
 
@@ -296,14 +318,22 @@
           let isCollapsed = layout.isHeadingCollapsed(at: headingIndex, in: model.document)
           let name =
             isCollapsed
-            ? String(
-              localized: "editor.accessibility.expandSection",
+            ? localization.resolve(
+              key: "editor.accessibility.expandSection",
               defaultValue: "Expand Section",
-              bundle: .module)
-            : String(
-              localized: "editor.accessibility.collapseSection",
+              fallback: String(
+                localized: "editor.accessibility.expandSection",
+                defaultValue: "Expand Section",
+                bundle: .module)
+            )
+            : localization.resolve(
+              key: "editor.accessibility.collapseSection",
               defaultValue: "Collapse Section",
-              bundle: .module)
+              fallback: String(
+                localized: "editor.accessibility.collapseSection",
+                defaultValue: "Collapse Section",
+                bundle: .module)
+            )
           let action = UIAccessibilityCustomAction(name: name) { [weak self] _ in
             self?.toggleHeadingFold(at: headingIndex) ?? false
           }
@@ -315,10 +345,16 @@
     }
 
     private lazy var engineUndoManager = EngineUndoManager(
-      canUndo: { [unowned self] in !isReadOnly && model.history.canUndo },
-      canRedo: { [unowned self] in !isReadOnly && model.history.canRedo },
-      undo: { [unowned self] in undoCommand() },
-      redo: { [unowned self] in redoCommand() })
+      canUndo: { [weak self] in
+        guard let self else { return false }
+        return !isReadOnly && model.history.canUndo
+      },
+      canRedo: { [weak self] in
+        guard let self else { return false }
+        return !isReadOnly && model.history.canRedo
+      },
+      undo: { [weak self] in self?.undoCommand() },
+      redo: { [weak self] in self?.redoCommand() })
 
     public var selectedTextRange: UITextRange? {
       get { NoteTextRange(model.linearSelection) }
@@ -360,6 +396,15 @@
 
     private var isSpellCheckingEnabled: Bool { spellCheckingType != .no }
 
+    private var isExportingImmediately: Bool {
+      switch exportStrategy {
+      case .immediate:
+        return true
+      case .debounced(let duration):
+        return duration <= .zero
+      }
+    }
+
     public init(
       markdown: String, width: CGFloat = 390,
       attachmentAdapters: [any AttachmentSyntaxAdapterProtocol] = []
@@ -368,6 +413,7 @@
       bridgeDocumentID = Self.makeDocumentID()
       lastMarkdown = markdown
       model = Self.makeModel(markdown: markdown, attachmentAdapters: attachmentAdapters)
+      exportedRevision = model.revision
       layout = NoteLayout(width: width, theme: .standard(dark: false, bodySize: 17))
       headingOutline = EditorHeadingOutline(model: model, layout: layout)
       super.init(frame: CGRect(x: 0, y: 0, width: width, height: 600))
@@ -375,11 +421,7 @@
       alwaysBounceVertical = true
       delaysContentTouches = false
       isAccessibilityElement = true
-      accessibilityLabel = String(
-        localized: "editor.accessibility.label", defaultValue: "Note", bundle: .module)
-      accessibilityHint = String(
-        localized: "editor.accessibility.hint", defaultValue: "Editable text area",
-        bundle: .module)
+      applyDefaultAccessibilityLocalization()
       accessibilityIdentifier = "editor"
       keyboardDismissMode = .interactive
       contentLayer.actions = [
@@ -412,10 +454,14 @@
     // MARK: Content
 
     public func load(markdown: String) {
+      pendingExport?.cancel()
+      pendingExport = nil
+      markdownExporter.reset()
       lastMarkdown = markdown
       activeResizeDrag = nil
       attachmentResizer = EditorAttachmentResizer()
       model = Self.makeModel(markdown: markdown, attachmentAdapters: attachmentAdapters)
+      exportedRevision = model.revision
       headingOutline = EditorHeadingOutline(model: model, layout: layout)
       annotations.removeAll()
       searchHighlightMatches = []
@@ -432,7 +478,10 @@
     }
 
     public func applyExternal(markdown: String) {
-      guard !markdown.utf8.elementsEqual(lastMarkdown.utf8) else { return }
+      guard !Self.areUTF8BytesEqual(markdown, lastMarkdown) else { return }
+      pendingExport?.cancel()
+      pendingExport = nil
+      markdownExporter.reset()
       cancelAllAttachmentPreviews()
       inputDelegate?.textWillChange(self)
       inputDelegate?.selectionWillChange(self)
@@ -440,6 +489,7 @@
       _ = model.applyExternal(
         source: markdown, codec: GFMMarkdownCodec(attachmentAdapters: attachmentAdapters))
       lastMarkdown = markdown
+      exportedRevision = model.revision
       if !headingOutline.collapsedHeadingIDs.isEmpty {
         headingOutline.syncCollapsedState(visibleRect: viewportVisibleRect)
       }
@@ -497,6 +547,9 @@
           model.commitMarked()
         }
       }
+      if pendingExport != nil {
+        flushExport()
+      }
       let result = super.resignFirstResponder()
       refresh(scrollsToCaret: false)
       onBridgeStateChange?()
@@ -518,11 +571,39 @@
     // MARK: Editing
 
     public func edit(_ action: () -> Void) {
+      let wasInsideEdit = isInsideEdit
+      isInsideEdit = true
+      defer { isInsideEdit = wasInsideEdit }
       let clock = ContinuousClock()
       let start = clock.now
       let paragraphCountBefore = model.document.count
       action()
+      let afterModel = clock.now
       refresh(scrollsToCaret: true, paragraphCountBeforeEdit: paragraphCountBefore)
+      let afterLayout = clock.now
+      let modelMilliseconds = (afterModel - start).milliseconds
+      let layoutMilliseconds = (afterLayout - afterModel).milliseconds
+      let rebuiltParagraphs = layout.lastRebuilt
+      let reusedParagraphs = layout.lastReused
+      if isExportingImmediately && model.marked == nil {
+        let exportMilliseconds = scheduleExport(shouldNotifyMetrics: false)
+        metrics = EditMetrics(
+          modelMilliseconds: modelMilliseconds,
+          layoutMilliseconds: layoutMilliseconds,
+          exportMilliseconds: exportMilliseconds,
+          rebuiltParagraphs: rebuiltParagraphs,
+          reusedParagraphs: reusedParagraphs)
+        notifyMetrics()
+      } else {
+        metrics = EditMetrics(
+          modelMilliseconds: modelMilliseconds,
+          layoutMilliseconds: layoutMilliseconds,
+          exportMilliseconds: 0,
+          rebuiltParagraphs: rebuiltParagraphs,
+          reusedParagraphs: reusedParagraphs)
+        notifyMetrics()
+        scheduleExport(shouldNotifyMetrics: true)
+      }
       let elapsed = clock.now - start
       lastEditMilliseconds = elapsed.milliseconds
       if model.marked == nil { postAccessibilityLayoutChangedIfNeeded() }
@@ -616,7 +697,14 @@
       inputDelegate?.selectionDidChange(self)
       inputDelegate?.textDidChange(self)
       postAccessibilityAnnouncementIfNeeded(
-        String(localized: "editor.accessibility.undone", defaultValue: "Undone", bundle: .module))
+        localization.resolve(
+          key: "editor.accessibility.undone",
+          defaultValue: "Undone",
+          fallback: String(
+            localized: "editor.accessibility.undone",
+            defaultValue: "Undone",
+            bundle: .module)
+        ))
     }
 
     @objc public func redoCommand() {
@@ -627,7 +715,14 @@
       inputDelegate?.selectionDidChange(self)
       inputDelegate?.textDidChange(self)
       postAccessibilityAnnouncementIfNeeded(
-        String(localized: "editor.accessibility.redone", defaultValue: "Redone", bundle: .module))
+        localization.resolve(
+          key: "editor.accessibility.redone",
+          defaultValue: "Redone",
+          fallback: String(
+            localized: "editor.accessibility.redone",
+            defaultValue: "Redone",
+            bundle: .module)
+        ))
     }
 
     @discardableResult
@@ -699,8 +794,8 @@
     }
 
     @objc public func openLinkCommand() {
-      if activateLink(at: model.caret) { return }
-      if activateFootnote(at: model.caret) { return }
+      guard !activateLink(at: model.caret) else { return }
+      guard !activateFootnote(at: model.caret) else { return }
       _ = activateMath(at: model.caret)
     }
 
@@ -1118,11 +1213,11 @@
     }
 
     @objc private func moveLeftCommand() {
-      if interceptKeyIfNeeded(.leftArrow) { return }
+      guard !interceptKeyIfNeeded(.leftArrow) else { return }
       moveHorizontalCommand(forward: false, extending: false)
     }
     @objc private func moveRightCommand() {
-      if interceptKeyIfNeeded(.rightArrow) { return }
+      guard !interceptKeyIfNeeded(.rightArrow) else { return }
       moveHorizontalCommand(forward: true, extending: false)
     }
     @objc private func selectLeftCommand() {
@@ -1132,11 +1227,11 @@
       moveHorizontalCommand(forward: true, extending: true)
     }
     @objc private func moveUpCommand() {
-      if interceptKeyIfNeeded(.upArrow) { return }
+      guard !interceptKeyIfNeeded(.upArrow) else { return }
       moveVerticalCommand(up: true, extending: false)
     }
     @objc private func moveDownCommand() {
-      if interceptKeyIfNeeded(.downArrow) { return }
+      guard !interceptKeyIfNeeded(.downArrow) else { return }
       moveVerticalCommand(up: false, extending: false)
     }
     @objc private func selectUpCommand() { moveVerticalCommand(up: true, extending: true) }
@@ -1202,8 +1297,12 @@
       var leadingElements: [UIMenuElement] = []
       if isReadOnly || model.selection == nil, model.linkActivation(at: model.caret) != nil {
         let openAction = UIAction(
-          title: String(
-            localized: "editor.menu.openLink", defaultValue: "Open Link", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.openLink",
+            defaultValue: "Open Link",
+            fallback: String(
+              localized: "editor.menu.openLink", defaultValue: "Open Link", bundle: .module)
+          ),
           image: UIImage(systemName: "arrow.up.right.square")
         ) { [weak self] _ in
           guard let self else { return }
@@ -1215,9 +1314,13 @@
       if !isReadOnly {
         if UIPasteboard.general.hasStrings {
           let pastePlainAction = UIAction(
-            title: String(
-              localized: "editor.menu.pasteAsPlainText", defaultValue: "Paste as Plain Text",
-              bundle: .module),
+            title: localization.resolve(
+              key: "editor.menu.pasteAsPlainText",
+              defaultValue: "Paste as Plain Text",
+              fallback: String(
+                localized: "editor.menu.pasteAsPlainText", defaultValue: "Paste as Plain Text",
+                bundle: .module)
+            ),
             image: UIImage(systemName: "doc.on.clipboard")
           ) { [weak self] _ in
             self?.pasteAsPlainText(nil)
@@ -1229,8 +1332,12 @@
           trailingElements.append(makeTableEditMenu())
         } else {
           let insertTableAction = UIAction(
-            title: String(
-              localized: "editor.menu.insertTable", defaultValue: "Insert Table", bundle: .module),
+            title: localization.resolve(
+              key: "editor.menu.insertTable",
+              defaultValue: "Insert Table",
+              fallback: String(
+                localized: "editor.menu.insertTable", defaultValue: "Insert Table", bundle: .module)
+            ),
             image: UIImage(systemName: "tablecells")
           ) { [weak self] _ in
             self?.insertTable()
@@ -1248,37 +1355,59 @@
       let activeStyles = model.activeStyles
       var actions: [UIAction] = [
         UIAction(
-          title: String(localized: "editor.menu.bold", defaultValue: "Bold", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.bold",
+            defaultValue: "Bold",
+            fallback: String(localized: "editor.menu.bold", defaultValue: "Bold", bundle: .module)
+          ),
           image: UIImage(systemName: "bold"),
           state: activeStyles.contains(.bold) ? .on : .off
         ) { [weak self] _ in
           self?.toggle(.bold)
         },
         UIAction(
-          title: String(localized: "editor.menu.italic", defaultValue: "Italic", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.italic",
+            defaultValue: "Italic",
+            fallback: String(
+              localized: "editor.menu.italic", defaultValue: "Italic", bundle: .module)
+          ),
           image: UIImage(systemName: "italic"),
           state: activeStyles.contains(.italic) ? .on : .off
         ) { [weak self] _ in
           self?.toggle(.italic)
         },
         UIAction(
-          title: String(localized: "editor.menu.code", defaultValue: "Code", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.code",
+            defaultValue: "Code",
+            fallback: String(localized: "editor.menu.code", defaultValue: "Code", bundle: .module)
+          ),
           image: UIImage(systemName: "chevron.left.forwardslash.chevron.right"),
           state: activeStyles.contains(.code) ? .on : .off
         ) { [weak self] _ in
           self?.toggle(.code)
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.strikethrough", defaultValue: "Strikethrough", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.strikethrough",
+            defaultValue: "Strikethrough",
+            fallback: String(
+              localized: "editor.menu.strikethrough", defaultValue: "Strikethrough", bundle: .module
+            )
+          ),
           image: UIImage(systemName: "strikethrough"),
           state: activeStyles.contains(.strike) ? .on : .off
         ) { [weak self] _ in
           self?.toggle(.strike)
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.highlight", defaultValue: "Highlight", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.highlight",
+            defaultValue: "Highlight",
+            fallback: String(
+              localized: "editor.menu.highlight", defaultValue: "Highlight", bundle: .module)
+          ),
           image: UIImage(systemName: "highlighter"),
           state: activeStyles.contains(.highlight) ? .on : .off
         ) { [weak self] _ in
@@ -1288,7 +1417,12 @@
       if onRequestLink != nil {
         actions.append(
           UIAction(
-            title: String(localized: "editor.menu.link", defaultValue: "Link…", bundle: .module),
+            title: localization.resolve(
+              key: "editor.menu.link",
+              defaultValue: "Link…",
+              fallback: String(
+                localized: "editor.menu.link", defaultValue: "Link…", bundle: .module)
+            ),
             image: UIImage(systemName: "link")
           ) { [weak self] _ in
             guard let self, !isReadOnly, model.marked == nil else { return }
@@ -1297,7 +1431,11 @@
         )
       }
       return UIMenu(
-        title: String(localized: "editor.menu.format", defaultValue: "Format", bundle: .module),
+        title: localization.resolve(
+          key: "editor.menu.format",
+          defaultValue: "Format",
+          fallback: String(localized: "editor.menu.format", defaultValue: "Format", bundle: .module)
+        ),
         image: UIImage(systemName: "textformat"),
         children: actions
       )
@@ -1310,9 +1448,13 @@
       let alignment = coordinate.map(currentTableAlignment(for:)) ?? .none
       let rowActions: [UIAction] = [
         UIAction(
-          title: String(
-            localized: "editor.menu.tableInsertRowAbove", defaultValue: "Insert Row Above",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableInsertRowAbove",
+            defaultValue: "Insert Row Above",
+            fallback: String(
+              localized: "editor.menu.tableInsertRowAbove", defaultValue: "Insert Row Above",
+              bundle: .module)
+          ),
           attributes: hasCell && !isHeader ? [] : .disabled
         ) { [weak self] _ in
           guard let self else { return }
@@ -1321,9 +1463,13 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableInsertRowBelow", defaultValue: "Insert Row Below",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableInsertRowBelow",
+            defaultValue: "Insert Row Below",
+            fallback: String(
+              localized: "editor.menu.tableInsertRowBelow", defaultValue: "Insert Row Below",
+              bundle: .module)
+          ),
           attributes: hasCell ? [] : .disabled
         ) { [weak self] _ in
           guard let self else { return }
@@ -1332,8 +1478,12 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableDeleteRow", defaultValue: "Delete Row", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableDeleteRow",
+            defaultValue: "Delete Row",
+            fallback: String(
+              localized: "editor.menu.tableDeleteRow", defaultValue: "Delete Row", bundle: .module)
+          ),
           attributes: hasCell && !isHeader ? .destructive : .disabled
         ) { [weak self] _ in
           guard let self else { return }
@@ -1342,8 +1492,12 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableMoveRowUp", defaultValue: "Move Row Up", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableMoveRowUp",
+            defaultValue: "Move Row Up",
+            fallback: String(
+              localized: "editor.menu.tableMoveRowUp", defaultValue: "Move Row Up", bundle: .module)
+          ),
           attributes: (coordinate.map { !$0.isHeader && $0.rowIndex > 1 } ?? false) ? [] : .disabled
         ) { [weak self] _ in
           guard let self else { return }
@@ -1352,9 +1506,13 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableMoveRowDown", defaultValue: "Move Row Down",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableMoveRowDown",
+            defaultValue: "Move Row Down",
+            fallback: String(
+              localized: "editor.menu.tableMoveRowDown", defaultValue: "Move Row Down",
+              bundle: .module)
+          ),
           attributes: (coordinate.map { !$0.isHeader && $0.rowIndex + 1 < $0.rowCount } ?? false)
             ? [] : .disabled
         ) { [weak self] _ in
@@ -1366,9 +1524,13 @@
       ]
       let columnActions: [UIAction] = [
         UIAction(
-          title: String(
-            localized: "editor.menu.tableInsertColumnLeft", defaultValue: "Insert Column Left",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableInsertColumnLeft",
+            defaultValue: "Insert Column Left",
+            fallback: String(
+              localized: "editor.menu.tableInsertColumnLeft", defaultValue: "Insert Column Left",
+              bundle: .module)
+          ),
           attributes: hasCell ? [] : .disabled
         ) { [weak self] _ in
           guard let self else { return }
@@ -1377,9 +1539,13 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableInsertColumnRight", defaultValue: "Insert Column Right",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableInsertColumnRight",
+            defaultValue: "Insert Column Right",
+            fallback: String(
+              localized: "editor.menu.tableInsertColumnRight", defaultValue: "Insert Column Right",
+              bundle: .module)
+          ),
           attributes: hasCell ? [] : .disabled
         ) { [weak self] _ in
           guard let self else { return }
@@ -1388,9 +1554,13 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableDeleteColumn", defaultValue: "Delete Column",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableDeleteColumn",
+            defaultValue: "Delete Column",
+            fallback: String(
+              localized: "editor.menu.tableDeleteColumn", defaultValue: "Delete Column",
+              bundle: .module)
+          ),
           attributes: (coordinate.map { $0.columnCount > 1 } ?? false) ? .destructive : .disabled
         ) { [weak self] _ in
           guard let self else { return }
@@ -1399,9 +1569,13 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableMoveColumnLeft", defaultValue: "Move Column Left",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableMoveColumnLeft",
+            defaultValue: "Move Column Left",
+            fallback: String(
+              localized: "editor.menu.tableMoveColumnLeft", defaultValue: "Move Column Left",
+              bundle: .module)
+          ),
           attributes: (coordinate.map { $0.columnIndex > 0 } ?? false) ? [] : .disabled
         ) { [weak self] _ in
           guard let self else { return }
@@ -1410,9 +1584,13 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableMoveColumnRight", defaultValue: "Move Column Right",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableMoveColumnRight",
+            defaultValue: "Move Column Right",
+            fallback: String(
+              localized: "editor.menu.tableMoveColumnRight", defaultValue: "Move Column Right",
+              bundle: .module)
+          ),
           attributes: (coordinate.map { $0.columnIndex + 1 < $0.columnCount } ?? false)
             ? [] : .disabled
         ) { [weak self] _ in
@@ -1424,8 +1602,12 @@
       ]
       let alignmentActions: [UIAction] = [
         UIAction(
-          title: String(
-            localized: "editor.menu.tableAlignLeft", defaultValue: "Align Left", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableAlignLeft",
+            defaultValue: "Align Left",
+            fallback: String(
+              localized: "editor.menu.tableAlignLeft", defaultValue: "Align Left", bundle: .module)
+          ),
           attributes: hasCell ? [] : .disabled,
           state: alignment == .left ? .on : .off
         ) { [weak self] _ in
@@ -1435,9 +1617,13 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableAlignCenter", defaultValue: "Align Center",
-            bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableAlignCenter",
+            defaultValue: "Align Center",
+            fallback: String(
+              localized: "editor.menu.tableAlignCenter", defaultValue: "Align Center",
+              bundle: .module)
+          ),
           attributes: hasCell ? [] : .disabled,
           state: alignment == .center ? .on : .off
         ) { [weak self] _ in
@@ -1447,8 +1633,13 @@
           }
         },
         UIAction(
-          title: String(
-            localized: "editor.menu.tableAlignRight", defaultValue: "Align Right", bundle: .module),
+          title: localization.resolve(
+            key: "editor.menu.tableAlignRight",
+            defaultValue: "Align Right",
+            fallback: String(
+              localized: "editor.menu.tableAlignRight", defaultValue: "Align Right", bundle: .module
+            )
+          ),
           attributes: hasCell ? [] : .disabled,
           state: alignment == .right ? .on : .off
         ) { [weak self] _ in
@@ -1459,8 +1650,13 @@
         },
       ]
       let deleteTableAction = UIAction(
-        title: String(
-          localized: "editor.menu.tableDeleteTable", defaultValue: "Delete Table", bundle: .module),
+        title: localization.resolve(
+          key: "editor.menu.tableDeleteTable",
+          defaultValue: "Delete Table",
+          fallback: String(
+            localized: "editor.menu.tableDeleteTable", defaultValue: "Delete Table", bundle: .module
+          )
+        ),
         attributes: .destructive
       ) { [weak self] _ in
         guard let self else { return }
@@ -1469,7 +1665,11 @@
         }
       }
       return UIMenu(
-        title: String(localized: "editor.menu.table", defaultValue: "Table", bundle: .module),
+        title: localization.resolve(
+          key: "editor.menu.table",
+          defaultValue: "Table",
+          fallback: String(localized: "editor.menu.table", defaultValue: "Table", bundle: .module)
+        ),
         image: UIImage(systemName: "tablecells"),
         children: [
           UIMenu(options: .displayInline, children: rowActions),
@@ -2008,14 +2208,106 @@
       return EditorModel(document: document, history: Live.makeHistory())
     }
 
+    private static func areUTF8BytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+      let contiguousResult = lhs.utf8.withContiguousStorageIfAvailable { lhsBuffer in
+        rhs.utf8.withContiguousStorageIfAvailable { rhsBuffer -> Bool in
+          guard lhsBuffer.count == rhsBuffer.count else { return false }
+          if lhsBuffer.baseAddress == rhsBuffer.baseAddress { return true }
+          return lhsBuffer.elementsEqual(rhsBuffer)
+        }
+      }
+      if let isEqual = contiguousResult ?? nil {
+        return isEqual
+      }
+      return lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
     private func observeMarkdownChanges() {
       model.onEdit = { [weak self] in
-        guard let self, let onMarkdownChange, model.marked == nil else { return }
-        let markdown = exportedMarkdown
-        guard !markdown.utf8.elementsEqual(lastMarkdown.utf8) else { return }
-        lastMarkdown = markdown
-        onMarkdownChange(markdown)
+        guard let self, !isInsideEdit else { return }
+        scheduleExport(shouldNotifyMetrics: true)
       }
+    }
+
+    @discardableResult
+    private func scheduleExport(shouldNotifyMetrics: Bool) -> Double {
+      guard model.marked == nil else {
+        pendingExport?.cancel()
+        pendingExport = nil
+        return 0
+      }
+      switch exportStrategy {
+      case .immediate:
+        guard exportedRevision != model.revision else { return 0 }
+        exportedRevision = model.revision
+        return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
+      case .debounced(let duration):
+        if duration <= .zero {
+          guard exportedRevision != model.revision else { return 0 }
+          exportedRevision = model.revision
+          return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
+        }
+        exportedRevision = model.revision
+        pendingExport?.cancel()
+        pendingExport = Task { @MainActor [weak self] in
+          do {
+            try await Task.sleep(for: duration)
+          } catch {
+            return
+          }
+          guard !Task.isCancelled else { return }
+          self?.pendingExport = nil
+          self?.exportNow(shouldNotifyMetrics: true)
+        }
+        return 0
+      }
+    }
+
+    @discardableResult
+    private func exportNow(shouldNotifyMetrics: Bool) -> Double {
+      guard model.marked == nil else { return 0 }
+      let clock = ContinuousClock()
+      let start = clock.now
+      let markdown = exportedMarkdown
+      let exportMilliseconds = (clock.now - start).milliseconds
+      metrics.exportMilliseconds = exportMilliseconds
+      if shouldNotifyMetrics {
+        notifyMetrics()
+      }
+      if !Self.areUTF8BytesEqual(markdown, lastMarkdown) {
+        lastMarkdown = markdown
+        onMarkdownChange?(markdown)
+      }
+      return exportMilliseconds
+    }
+
+    private func notifyMetrics() {
+      onMetrics?(metrics)
+      onBridgeMetrics?(metrics)
+    }
+
+    private func applyDefaultAccessibilityLocalization() {
+      let label = localization.resolve(
+        key: "editor.accessibility.label",
+        defaultValue: "Note",
+        fallback: String(
+          localized: "editor.accessibility.label", defaultValue: "Note", bundle: .module)
+      )
+      let hint = localization.resolve(
+        key: "editor.accessibility.hint",
+        defaultValue: "Editable text area",
+        fallback: String(
+          localized: "editor.accessibility.hint", defaultValue: "Editable text area",
+          bundle: .module)
+      )
+      if accessibilityLabel == nil || accessibilityLabel == defaultAccessibilityLabel {
+        accessibilityLabel = label
+      }
+      if accessibilityHint == nil || accessibilityHint == defaultAccessibilityHint {
+        accessibilityHint = hint
+      }
+      defaultAccessibilityLabel = label
+      defaultAccessibilityHint = hint
     }
 
     private func pasteboardMarkdown() -> String? {
@@ -2224,7 +2516,7 @@
 
   extension NoteEditorView {
     package var isEditorFocused: Bool { isFirstResponder }
-    package var hasPendingExport: Bool { false }
+    package var hasPendingExport: Bool { pendingExport != nil }
 
     package var viewportVisibleRect: CGRect {
       CGRect(x: 0, y: contentOffset.y, width: bounds.width, height: bounds.height)
@@ -2283,11 +2575,11 @@
     }
 
     package func flushExport() {
-      guard let onMarkdownChange, model.marked == nil else { return }
-      let markdown = exportedMarkdown
-      guard !markdown.utf8.elementsEqual(lastMarkdown.utf8) else { return }
-      lastMarkdown = markdown
-      onMarkdownChange(markdown)
+      pendingExport?.cancel()
+      pendingExport = nil
+      guard model.marked == nil else { return }
+      exportedRevision = model.revision
+      exportNow(shouldNotifyMetrics: true)
     }
 
     package func refreshAfterAttachmentPreview() {

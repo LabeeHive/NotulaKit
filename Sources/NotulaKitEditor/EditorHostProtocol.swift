@@ -17,6 +17,7 @@ protocol EditorHostProtocol: AnyObject {
   var visibleRect: CGRect { get }
   var highlightedBlockRange: ClosedRange<Int>? { get }
   var onStateChange: (() -> Void)? { get set }
+  var onMetrics: ((EditMetrics) -> Void)? { get set }
   var onBeforePaste: ((String?, TextPosition) -> Bool)? { get set }
   var onInterceptKey: ((EditorInterceptedKey) -> Bool)? { get set }
 
@@ -33,4 +34,8 @@ protocol EditorHostProtocol: AnyObject {
 
 extension EditorHostProtocol {
   var headingOutline: EditorHeadingOutline? { nil }
+  var onMetrics: ((EditMetrics) -> Void)? {
+    get { nil }
+    set {}
+  }
 }

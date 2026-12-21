@@ -33,6 +33,7 @@ public final class NotulaEditorSession {
   @ObservationIgnored public var onInterceptPaste: ((String?, EditorInsertionAnchor) -> Bool)?
   @ObservationIgnored public var onInterceptKey: ((EditorInterceptedKey) -> Bool)?
   @ObservationIgnored public var onCaretParagraphChange: ((EditorCaretParagraphContext) -> Void)?
+  @ObservationIgnored public var onMetrics: ((EditMetrics) -> Void)?
 
   @ObservationIgnored private var host: (any EditorHostProtocol)?
   @ObservationIgnored private var pendingHosts: [any EditorHostProtocol] = []
@@ -130,6 +131,10 @@ public final class NotulaEditorSession {
       guard let self, let newHost, self.host === newHost else { return }
       self.syncState()
     }
+    newHost.onMetrics = { [weak self, weak newHost] metrics in
+      guard let self, let newHost, self.host === newHost else { return }
+      self.onMetrics?(metrics)
+    }
     newHost.onBeforePaste = { [weak self, weak newHost] text, position in
       guard let self, let newHost, self.host === newHost else { return false }
       guard let onInterceptPaste = self.onInterceptPaste else { return false }
@@ -150,6 +155,7 @@ public final class NotulaEditorSession {
     pendingHosts.removeAll { $0 === target || !$0.isAlive }
     guard host === target else { return }
     target.onStateChange = nil
+    target.onMetrics = nil
     target.onBeforePaste = nil
     target.onInterceptKey = nil
     target.updateSearchHighlights([], activeIndex: nil)

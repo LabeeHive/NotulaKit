@@ -4,7 +4,7 @@ import NotulaMarkdownKit
 import QuartzCore
 
 @MainActor
-package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
+package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   NSUserInterfaceValidations
 {
   private struct ActiveResizeDrag {
@@ -15,7 +15,6 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     var currentWidth: CGFloat
   }
 
-  static let exportDelay: TimeInterval = 0.15
   private static let minAttachmentResizeWidth: CGFloat = 48
   private static let markdownPasteboardType = NSPasteboard.PasteboardType(
     "jp.labee.NotulaKit.markdown")
@@ -36,10 +35,21 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       updateCaret()
     }
   }
-  var isExportingImmediately = false
+  package var localization: EditorLocalization = .default
+  package var exportStrategy: EditorExportStrategy = .debounced(
+    EditorExportStrategy.defaultDebounce
+  )
+  {
+    didSet {
+      if isExportingImmediately, pendingExport != nil {
+        flushExport()
+      }
+    }
+  }
   var editorAccessibilityLabel: String?
   package var onChange: ((String) -> Void)?
   package var onMetrics: ((EditMetrics) -> Void)?
+  package var onBridgeMetrics: ((EditMetrics) -> Void)?
   package var onSelectionChange: (() -> Void)?
   package var onAttachmentActivate: ((AttachmentReference) -> Void)?
   package var onLinkActivate: ((LinkActivation) -> Bool)?
@@ -105,6 +115,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   private var activeResizeDrag: ActiveResizeDrag?
   private var lastCollapsedParagraphIDs: Set<Int> = []
   private var pendingExport: Task<Void, Never>?
+  private let markdownExporter = IncrementalMarkdownExporter()
   lazy var textCheckingClient = TextCheckingClient(view: self)
   package lazy var textChecking = NSTextCheckingController(client: textCheckingClient)
   package var annotations = TextAnnotations()
@@ -134,15 +145,24 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   package var hasPendingExport: Bool { pendingExport != nil }
 
+  var isExportingImmediately: Bool {
+    get {
+      switch exportStrategy {
+      case .immediate: true
+      case .debounced(let duration): duration <= .zero
+      }
+    }
+    set {
+      exportStrategy = newValue ? .immediate : .debounced(EditorExportStrategy.defaultDebounce)
+    }
+  }
+
   var pasteboard: NSPasteboard = .general
 
   private var exportedRevision = 0
 
   private var isPreparing = false
   private var lastViewport: CGRect?
-  private var clipObserver: NSObjectProtocol?
-  private var clipFrameObserver: NSObjectProtocol?
-  private var windowObservers: [NSObjectProtocol] = []
 
   // MARK: Drawing
 
@@ -244,6 +264,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     }
     writingContexts.removeAll()
     model = Self.makeModel(markdown: markdown, attachmentAdapters: attachmentAdapters)
+    markdownExporter.reset()
     headingOutline = EditorHeadingOutline(model: model, layout: layout)
     lastCollapsedParagraphIDs = []
     lastExported = markdown
@@ -264,7 +285,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 
   package func applyExternal(markdown: String) {
-    guard !markdown.utf8.elementsEqual(lastExported.utf8) else { return }
+    guard !Self.areUTF8BytesEqual(markdown, lastExported) else { return }
     pendingExport?.cancel()
     pendingExport = nil
     cancelAllAttachmentPreviews()
@@ -279,6 +300,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     if model.applyExternal(
       source: markdown, codec: GFMMarkdownCodec(attachmentAdapters: attachmentAdapters))
     {
+      markdownExporter.reset()
       lastExported = markdown
       exportedRevision = model.revision
       if !headingOutline.collapsedHeadingIDs.isEmpty {
@@ -296,7 +318,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     guard pendingExport != nil else { return }
     pendingExport?.cancel()
     pendingExport = nil
-    exportNow()
+    _ = exportNow(shouldNotifyMetrics: true)
   }
 
   // MARK: Layout
@@ -349,29 +371,19 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   package override func viewDidMoveToSuperview() {
     super.viewDidMoveToSuperview()
-    if let clipObserver { NotificationCenter.default.removeObserver(clipObserver) }
-    clipObserver = nil
-    if let clipFrameObserver { NotificationCenter.default.removeObserver(clipFrameObserver) }
-    clipFrameObserver = nil
+    NotificationCenter.default.removeObserver(
+      self, name: NSView.boundsDidChangeNotification, object: nil)
+    NotificationCenter.default.removeObserver(
+      self, name: NSView.frameDidChangeNotification, object: nil)
     guard let clip = enclosingScrollView?.contentView else { return }
     clip.postsBoundsChangedNotifications = true
     clip.postsFrameChangedNotifications = true
-    clipObserver = NotificationCenter.default.addObserver(
-      forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
-    ) { [weak self] _ in
-      MainActor.assumeIsolated {
-        self?.prepareVisible()
-        self?.considerVisibleTextChecking()
-        self?.onBridgeStateChange?()
-      }
-    }
-    clipFrameObserver = NotificationCenter.default.addObserver(
-      forName: NSView.frameDidChangeNotification, object: clip, queue: .main
-    ) { [weak self] _ in
-      MainActor.assumeIsolated {
-        self?.onBridgeStateChange?()
-      }
-    }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(clipViewBoundsDidChange(_:)),
+      name: NSView.boundsDidChangeNotification, object: clip)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(clipViewFrameDidChange(_:)),
+      name: NSView.frameDidChangeNotification, object: clip)
   }
 
   package override func updateLayer() {
@@ -432,15 +444,33 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     inputContext?.invalidateCharacterCoordinates()
     window?.invalidateCursorRects(for: self)
     NSAccessibility.post(element: self, notification: .valueChanged)
-    metrics = EditMetrics(
-      modelMilliseconds: (afterModel - start).milliseconds,
-      layoutMilliseconds: (afterLayout - afterModel).milliseconds,
-      exportMilliseconds: metrics.exportMilliseconds,
-      rebuiltParagraphs: layout.lastRebuilt, reusedParagraphs: layout.lastReused)
-    onMetrics?(metrics)
-    onSelectionChange?()
-    onBridgeStateChange?()
-    scheduleExport()
+    let modelMilliseconds = (afterModel - start).milliseconds
+    let layoutMilliseconds = (afterLayout - afterModel).milliseconds
+    let rebuiltParagraphs = layout.lastRebuilt
+    let reusedParagraphs = layout.lastReused
+    if isExportingImmediately, model.marked == nil {
+      let exportMilliseconds = scheduleExport(shouldNotifyMetrics: false)
+      metrics = EditMetrics(
+        modelMilliseconds: modelMilliseconds,
+        layoutMilliseconds: layoutMilliseconds,
+        exportMilliseconds: exportMilliseconds,
+        rebuiltParagraphs: rebuiltParagraphs,
+        reusedParagraphs: reusedParagraphs)
+      notifyMetrics()
+      onSelectionChange?()
+      onBridgeStateChange?()
+    } else {
+      metrics = EditMetrics(
+        modelMilliseconds: modelMilliseconds,
+        layoutMilliseconds: layoutMilliseconds,
+        exportMilliseconds: 0,
+        rebuiltParagraphs: rebuiltParagraphs,
+        reusedParagraphs: reusedParagraphs)
+      notifyMetrics()
+      onSelectionChange?()
+      onBridgeStateChange?()
+      _ = scheduleExport(shouldNotifyMetrics: true)
+    }
     textDidChangeForChecking()
   }
 
@@ -497,16 +527,17 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   package override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
-    windowObservers = []
+    NotificationCenter.default.removeObserver(
+      self, name: NSWindow.didBecomeKeyNotification, object: nil)
+    NotificationCenter.default.removeObserver(
+      self, name: NSWindow.didResignKeyNotification, object: nil)
     guard let window else { return }
-    windowObservers = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification].map {
-      name in
-      NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) {
-        [weak self] _ in
-        MainActor.assumeIsolated { self?.windowKeyChanged() }
-      }
-    }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(windowKeyStatusDidChange(_:)),
+      name: NSWindow.didBecomeKeyNotification, object: window)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(windowKeyStatusDidChange(_:)),
+      name: NSWindow.didResignKeyNotification, object: window)
     Task { @MainActor [weak self] in
       guard let self, let window = self.window else { return }
       if window.firstResponder === window || window.firstResponder == nil {
@@ -740,29 +771,53 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     }
     if isReadOnly {
       item(
-        String(localized: "editor.menu.copy", defaultValue: "Copy", bundle: .module),
+        localization.resolve(
+          key: "editor.menu.copy",
+          defaultValue: "Copy",
+          fallback: String(localized: "editor.menu.copy", defaultValue: "Copy", bundle: .module)
+        ),
         #selector(copy(_:)), "c")
       if model.marked == nil, let activation = model.linkActivation(at: model.caret) {
         menu.addItem(.separator())
-        let format = String(
-          localized: "editor.menu.openLink", defaultValue: "Open Link: %@", bundle: .module)
+        let format = localization.resolve(
+          key: "editor.menu.openLink",
+          defaultValue: "Open Link: %@",
+          fallback: String(
+            localized: "editor.menu.openLink", defaultValue: "Open Link: %@", bundle: .module)
+        )
         item(String(format: format, activation.rawURL), #selector(openLinkAction(_:)))
       }
       return menu
     }
     item(
-      String(localized: "editor.menu.cut", defaultValue: "Cut", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.cut",
+        defaultValue: "Cut",
+        fallback: String(localized: "editor.menu.cut", defaultValue: "Cut", bundle: .module)
+      ),
       #selector(cut(_:)), "x")
     item(
-      String(localized: "editor.menu.copy", defaultValue: "Copy", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.copy",
+        defaultValue: "Copy",
+        fallback: String(localized: "editor.menu.copy", defaultValue: "Copy", bundle: .module)
+      ),
       #selector(copy(_:)), "c")
     item(
-      String(localized: "editor.menu.paste", defaultValue: "Paste", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.paste",
+        defaultValue: "Paste",
+        fallback: String(localized: "editor.menu.paste", defaultValue: "Paste", bundle: .module)
+      ),
       #selector(paste(_:)), "v")
     item(
-      String(
-        localized: "editor.menu.pasteAsPlainText", defaultValue: "Paste as Plain Text",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.pasteAsPlainText",
+        defaultValue: "Paste as Plain Text",
+        fallback: String(
+          localized: "editor.menu.pasteAsPlainText", defaultValue: "Paste as Plain Text",
+          bundle: .module)
+      ),
       #selector(pasteAsPlainText(_:)), "v", [.command, .option, .shift])
     menu.addItem(.separator())
     func styleItem(
@@ -776,32 +831,61 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       menu.addItem(entry)
     }
     styleItem(
-      String(localized: "editor.menu.bold", defaultValue: "Bold", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.bold",
+        defaultValue: "Bold",
+        fallback: String(localized: "editor.menu.bold", defaultValue: "Bold", bundle: .module)
+      ),
       #selector(toggleBoldAction(_:)), .bold, "b")
     styleItem(
-      String(localized: "editor.menu.italic", defaultValue: "Italic", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.italic",
+        defaultValue: "Italic",
+        fallback: String(localized: "editor.menu.italic", defaultValue: "Italic", bundle: .module)
+      ),
       #selector(toggleItalicAction(_:)), .italic, "i")
     styleItem(
-      String(
-        localized: "editor.menu.strikethrough", defaultValue: "Strikethrough", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.strikethrough",
+        defaultValue: "Strikethrough",
+        fallback: String(
+          localized: "editor.menu.strikethrough", defaultValue: "Strikethrough", bundle: .module)
+      ),
       #selector(toggleStrikeAction(_:)), .strike, "x", [.command, .shift])
     styleItem(
-      String(localized: "editor.menu.highlight", defaultValue: "Highlight", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.highlight",
+        defaultValue: "Highlight",
+        fallback: String(
+          localized: "editor.menu.highlight", defaultValue: "Highlight", bundle: .module)
+      ),
       #selector(toggleHighlightAction(_:)), .highlight, "h", [.command, .shift])
     styleItem(
-      String(localized: "editor.menu.code", defaultValue: "Code", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.code",
+        defaultValue: "Code",
+        fallback: String(localized: "editor.menu.code", defaultValue: "Code", bundle: .module)
+      ),
       #selector(toggleCodeAction(_:)), .code, "e")
     if onRequestLink != nil {
       item(
-        String(localized: "editor.menu.link", defaultValue: "Link…", bundle: .module),
+        localization.resolve(
+          key: "editor.menu.link",
+          defaultValue: "Link…",
+          fallback: String(localized: "editor.menu.link", defaultValue: "Link…", bundle: .module)
+        ),
         #selector(editLinkAction(_:)), "k")
     }
     if model.marked == nil, model.selection == nil,
       let activation = model.linkActivation(at: model.caret)
     {
       menu.addItem(.separator())
-      let format = String(
-        localized: "editor.menu.openLink", defaultValue: "Open Link: %@", bundle: .module)
+      let format = localization.resolve(
+        key: "editor.menu.openLink",
+        defaultValue: "Open Link: %@",
+        fallback: String(
+          localized: "editor.menu.openLink", defaultValue: "Open Link: %@", bundle: .module)
+      )
       item(String(format: format, activation.rawURL), #selector(openLinkAction(_:)))
     }
     menu.addItem(.separator())
@@ -809,7 +893,12 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       menu.addItem(makeTableMenuItem())
     } else {
       item(
-        String(localized: "editor.menu.insertTable", defaultValue: "Insert Table", bundle: .module),
+        localization.resolve(
+          key: "editor.menu.insertTable",
+          defaultValue: "Insert Table",
+          fallback: String(
+            localized: "editor.menu.insertTable", defaultValue: "Insert Table", bundle: .module)
+        ),
         #selector(insertTableAction(_:)))
     }
     return menu
@@ -1361,6 +1450,20 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   private static func makeDocumentID() -> UUID { Live.makeDocumentID() }
 
+  @objc private func clipViewBoundsDidChange(_ notification: Notification) {
+    prepareVisible()
+    considerVisibleTextChecking()
+    onBridgeStateChange?()
+  }
+
+  @objc private func clipViewFrameDidChange(_ notification: Notification) {
+    onBridgeStateChange?()
+  }
+
+  @objc private func windowKeyStatusDidChange(_ notification: Notification) {
+    windowKeyChanged()
+  }
+
   private static func makeModel(
     markdown: String, attachmentAdapters: [any AttachmentSyntaxAdapterProtocol]
   ) -> EditorModel {
@@ -1369,46 +1472,86 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     return EditorModel(document: document, history: Live.makeHistory())
   }
 
-  private func scheduleExport() {
+  private static func areUTF8BytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+    let fastResult = lhs.utf8.withContiguousStorageIfAvailable { lhsBuffer in
+      rhs.utf8.withContiguousStorageIfAvailable { rhsBuffer -> Bool in
+        guard lhsBuffer.count == rhsBuffer.count else { return false }
+        if lhsBuffer.baseAddress == rhsBuffer.baseAddress {
+          return true
+        }
+        return lhsBuffer.elementsEqual(rhsBuffer)
+      }
+    }
+    if let resolved = fastResult.flatMap({ $0 }) {
+      return resolved
+    }
+    return lhs.utf8.elementsEqual(rhs.utf8)
+  }
+
+  private func notifyMetrics() {
+    onMetrics?(metrics)
+    onBridgeMetrics?(metrics)
+  }
+
+  @discardableResult
+  private func scheduleExport(shouldNotifyMetrics: Bool = true) -> Double {
     guard model.marked == nil else {
       pendingExport?.cancel()
       pendingExport = nil
-      return
+      return 0
     }
-    if isExportingImmediately {
-      guard exportedRevision != model.revision else { return }
+    switch exportStrategy {
+    case .immediate:
+      pendingExport?.cancel()
+      pendingExport = nil
+      guard exportedRevision != model.revision else { return 0 }
       exportedRevision = model.revision
-      exportNow()
-      return
-    }
-    exportedRevision = model.revision
-    pendingExport?.cancel()
-    pendingExport = Task { @MainActor [weak self] in
-      do {
-        try await Task.sleep(for: .seconds(Self.exportDelay))
-      } catch {
-        return
+      return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
+    case .debounced(let duration) where duration <= .zero:
+      pendingExport?.cancel()
+      pendingExport = nil
+      guard exportedRevision != model.revision else { return 0 }
+      exportedRevision = model.revision
+      return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
+    case .debounced(let duration):
+      exportedRevision = model.revision
+      pendingExport?.cancel()
+      pendingExport = Task { @MainActor [weak self] in
+        do {
+          try await Task.sleep(for: duration)
+        } catch {
+          return
+        }
+        guard !Task.isCancelled else { return }
+        self?.pendingExport = nil
+        _ = self?.exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
       }
-      guard !Task.isCancelled else { return }
-      self?.pendingExport = nil
-      self?.exportNow()
+      return 0
     }
   }
 
-  private func exportNow() {
-    guard model.marked == nil else { return }
+  @discardableResult
+  private func exportNow(shouldNotifyMetrics: Bool = true) -> Double {
+    guard model.marked == nil else { return 0 }
     let clock = ContinuousClock()
     let start = clock.now
-    let codec = GFMMarkdownCodec(attachmentAdapters: attachmentAdapters)
-    let markdown = codec.encode(
-      attachmentResizer.committedContents(in: model.document),
-      metadata: DefaultDocumentMetadata(lineEnding: model.document.lineEnding))
-    metrics.exportMilliseconds = (clock.now - start).milliseconds
-    onMetrics?(metrics)
-    if !markdown.utf8.elementsEqual(lastExported.utf8) {
+    let contentsOverride =
+      attachmentResizer.hasActivePreview
+      ? attachmentResizer.committedContents(in: model.document) : nil
+    let markdown = markdownExporter.export(
+      document: model.document,
+      contents: contentsOverride,
+      attachmentAdapters: attachmentAdapters)
+    let exportMilliseconds = (clock.now - start).milliseconds
+    if shouldNotifyMetrics {
+      metrics.exportMilliseconds = exportMilliseconds
+      notifyMetrics()
+    }
+    if !Self.areUTF8BytesEqual(markdown, lastExported) {
       lastExported = markdown
       onChange?(markdown)
     }
+    return exportMilliseconds
   }
 
   @discardableResult
@@ -1858,7 +2001,11 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 
   private func makeTableMenuItem() -> NSMenuItem {
-    let title = String(localized: "editor.menu.table", defaultValue: "Table", bundle: .module)
+    let title = localization.resolve(
+      key: "editor.menu.table",
+      defaultValue: "Table",
+      fallback: String(localized: "editor.menu.table", defaultValue: "Table", bundle: .module)
+    )
     let submenu = NSMenu(title: title)
     func add(_ itemTitle: String, _ action: Selector) {
       let entry = NSMenuItem(title: itemTitle, action: action, keyEquivalent: "")
@@ -1867,69 +2014,126 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       submenu.addItem(entry)
     }
     add(
-      String(
-        localized: "editor.menu.tableInsertRowAbove", defaultValue: "Insert Row Above",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableInsertRowAbove",
+        defaultValue: "Insert Row Above",
+        fallback: String(
+          localized: "editor.menu.tableInsertRowAbove", defaultValue: "Insert Row Above",
+          bundle: .module)
+      ),
       #selector(tableInsertRowAboveAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableInsertRowBelow", defaultValue: "Insert Row Below",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableInsertRowBelow",
+        defaultValue: "Insert Row Below",
+        fallback: String(
+          localized: "editor.menu.tableInsertRowBelow", defaultValue: "Insert Row Below",
+          bundle: .module)
+      ),
       #selector(tableInsertRowBelowAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableDeleteRow", defaultValue: "Delete Row", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableDeleteRow",
+        defaultValue: "Delete Row",
+        fallback: String(
+          localized: "editor.menu.tableDeleteRow", defaultValue: "Delete Row", bundle: .module)
+      ),
       #selector(tableDeleteRowAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableMoveRowUp", defaultValue: "Move Row Up", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableMoveRowUp",
+        defaultValue: "Move Row Up",
+        fallback: String(
+          localized: "editor.menu.tableMoveRowUp", defaultValue: "Move Row Up", bundle: .module)
+      ),
       #selector(tableMoveRowUpAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableMoveRowDown", defaultValue: "Move Row Down", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableMoveRowDown",
+        defaultValue: "Move Row Down",
+        fallback: String(
+          localized: "editor.menu.tableMoveRowDown", defaultValue: "Move Row Down", bundle: .module)
+      ),
       #selector(tableMoveRowDownAction(_:)))
     submenu.addItem(.separator())
     add(
-      String(
-        localized: "editor.menu.tableInsertColumnLeft", defaultValue: "Insert Column Left",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableInsertColumnLeft",
+        defaultValue: "Insert Column Left",
+        fallback: String(
+          localized: "editor.menu.tableInsertColumnLeft", defaultValue: "Insert Column Left",
+          bundle: .module)
+      ),
       #selector(tableInsertColumnLeftAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableInsertColumnRight", defaultValue: "Insert Column Right",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableInsertColumnRight",
+        defaultValue: "Insert Column Right",
+        fallback: String(
+          localized: "editor.menu.tableInsertColumnRight", defaultValue: "Insert Column Right",
+          bundle: .module)
+      ),
       #selector(tableInsertColumnRightAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableDeleteColumn", defaultValue: "Delete Column", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableDeleteColumn",
+        defaultValue: "Delete Column",
+        fallback: String(
+          localized: "editor.menu.tableDeleteColumn", defaultValue: "Delete Column", bundle: .module
+        )
+      ),
       #selector(tableDeleteColumnAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableMoveColumnLeft", defaultValue: "Move Column Left",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableMoveColumnLeft",
+        defaultValue: "Move Column Left",
+        fallback: String(
+          localized: "editor.menu.tableMoveColumnLeft", defaultValue: "Move Column Left",
+          bundle: .module)
+      ),
       #selector(tableMoveColumnLeftAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableMoveColumnRight", defaultValue: "Move Column Right",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableMoveColumnRight",
+        defaultValue: "Move Column Right",
+        fallback: String(
+          localized: "editor.menu.tableMoveColumnRight", defaultValue: "Move Column Right",
+          bundle: .module)
+      ),
       #selector(tableMoveColumnRightAction(_:)))
     submenu.addItem(.separator())
     add(
-      String(
-        localized: "editor.menu.tableAlignLeft", defaultValue: "Align Left", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableAlignLeft",
+        defaultValue: "Align Left",
+        fallback: String(
+          localized: "editor.menu.tableAlignLeft", defaultValue: "Align Left", bundle: .module)
+      ),
       #selector(tableAlignLeftAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableAlignCenter", defaultValue: "Align Center", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableAlignCenter",
+        defaultValue: "Align Center",
+        fallback: String(
+          localized: "editor.menu.tableAlignCenter", defaultValue: "Align Center", bundle: .module)
+      ),
       #selector(tableAlignCenterAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableAlignRight", defaultValue: "Align Right", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableAlignRight",
+        defaultValue: "Align Right",
+        fallback: String(
+          localized: "editor.menu.tableAlignRight", defaultValue: "Align Right", bundle: .module)
+      ),
       #selector(tableAlignRightAction(_:)))
     submenu.addItem(.separator())
     add(
-      String(
-        localized: "editor.menu.tableDeleteTable", defaultValue: "Delete Table", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableDeleteTable",
+        defaultValue: "Delete Table",
+        fallback: String(
+          localized: "editor.menu.tableDeleteTable", defaultValue: "Delete Table", bundle: .module)
+      ),
       #selector(tableDeleteTableAction(_:)))
     let tableItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
     tableItem.submenu = submenu
@@ -2021,7 +2225,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 }
 
-extension NoteTextView: @preconcurrency NSWritingToolsCoordinator.Delegate {
+extension NoteTextView: @MainActor NSWritingToolsCoordinator.Delegate {
   // MARK: Contexts
 
   package func writingToolsCoordinator(

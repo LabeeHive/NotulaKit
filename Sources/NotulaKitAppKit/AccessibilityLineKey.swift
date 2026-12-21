@@ -44,7 +44,12 @@ extension NoteTextView {
   package override func accessibilityRole() -> NSAccessibility.Role? { .textArea }
   package override func accessibilityLabel() -> String? {
     editorAccessibilityLabel
-      ?? String(localized: "editor.accessibility.label", defaultValue: "Note", bundle: .module)
+      ?? localization.resolve(
+        key: "editor.accessibility.label",
+        defaultValue: "Note",
+        fallback: String(
+          localized: "editor.accessibility.label", defaultValue: "Note", bundle: .module)
+      )
   }
   package override func accessibilityValue() -> Any? { model.plainText() }
   package override func accessibilityNumberOfCharacters() -> Int { model.linearLength }
@@ -56,22 +61,32 @@ extension NoteTextView {
       let isCollapsed = layout.isHeadingCollapsed(at: headingIndex, in: model.document)
       let name =
         isCollapsed
-        ? String(
-          localized: "editor.accessibility.expandSection",
+        ? localization.resolve(
+          key: "editor.accessibility.expandSection",
           defaultValue: "Expand Section",
-          bundle: .module)
-        : String(
-          localized: "editor.accessibility.collapseSection",
+          fallback: String(
+            localized: "editor.accessibility.expandSection",
+            defaultValue: "Expand Section",
+            bundle: .module)
+        )
+        : localization.resolve(
+          key: "editor.accessibility.collapseSection",
           defaultValue: "Collapse Section",
-          bundle: .module)
-      let action = NSAccessibilityCustomAction(name: name) { [weak self] in
-        MainActor.assumeIsolated {
-          self?.toggleHeadingFold(at: headingIndex) ?? false
-        }
-      }
+          fallback: String(
+            localized: "editor.accessibility.collapseSection",
+            defaultValue: "Collapse Section",
+            bundle: .module)
+        )
+      let action = NSAccessibilityCustomAction(
+        name: name, target: self, selector: #selector(toggleFocusedHeadingFoldAction))
       actions.append(action)
     }
     return actions.isEmpty ? nil : actions
+  }
+
+  @objc private func toggleFocusedHeadingFoldAction() -> Bool {
+    guard let headingIndex = foldableHeadingParagraphForCaret() else { return false }
+    return toggleHeadingFold(at: headingIndex)
   }
 
   // MARK: Selection
