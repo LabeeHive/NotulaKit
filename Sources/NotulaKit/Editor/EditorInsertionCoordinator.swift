@@ -451,10 +451,16 @@ public enum EditorInsertionCoordinator {
       return .rejected(.invalidRange)
     }
     let content = paragraph.content
+    let quote = content.block.quote
+    if quote > 0 {
+      attachmentLines = attachmentLines.map { attachment in
+        attachment.withBlock(BlockStyle(kind: attachment.block.kind, quote: quote))
+      }
+    }
     var operations: [Operation] = []
     let lastCaret: ModelPosition
 
-    if content.isEmpty && content.block == .paragraph {
+    if content.isEmpty && content.block == BlockStyle(quote: quote) {
       operations.append(.setContent(id: paragraph.id, content: attachmentLines[0]))
       if attachmentLines.count > 1 {
         let extra = attachmentLines.dropFirst().map {

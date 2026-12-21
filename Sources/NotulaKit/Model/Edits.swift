@@ -119,6 +119,20 @@ public enum Edits {
     }
     let headPart = current.slice(0..<at.offset)
     let tailPart = current.slice(at.offset..<current.length)
+    let lastLine = lines[lines.count - 1]
+    let needsHeadSplit = !headPart.isEmpty && isBlockOnlyKind(first.block.kind)
+    let needsTailSplit = !tailPart.isEmpty && isBlockOnlyKind(lastLine.block.kind)
+    if needsHeadSplit || needsTailSplit {
+      return insertBlockBoundaryLines(
+        document,
+        at: at,
+        current: current,
+        lines: lines,
+        headIsEmpty: headPart.isEmpty,
+        tailIsEmpty: tailPart.isEmpty,
+        applyingQuoteOffset: applyingQuoteOffset
+      )
+    }
     func joined(_ left: LineContent, _ right: LineContent, block: BlockStyle) -> LineContent {
       var result = left.withBlock(block)
       result.append(right)
@@ -201,5 +215,61 @@ public enum Edits {
           ids: old[(prefix + insertedCount)..<(prefix + removedCount)].map(\.id)))
     }
     return operations
+  }
+
+  private static func isBlockOnlyKind(_ kind: BlockKind) -> Bool {
+    switch kind {
+    case .fence, .tableHeader, .tableDelimiter, .tableRow, .alert, .rule, .attachment:
+      return true
+    case .paragraph, .heading, .bullet, .ordered, .code:
+      return false
+    }
+  }
+
+  private static func insertBlockBoundaryLines(
+    _ document: NoteDocument,
+    at: ModelPosition,
+    current: LineContent,
+    lines: [LineContent],
+    headIsEmpty: Bool,
+    tailIsEmpty: Bool,
+    applyingQuoteOffset: (LineContent) -> LineContent
+  ) -> (operations: [Operation], caret: ModelPosition) {
+    if headIsEmpty {
+      var head = applyingQuoteOffset(lines[0])
+      head.hasLeadingBOM = current.hasLeadingBOM
+      var tail = current
+      tail.hasLeadingBOM = false
+      let tailID = document.allocateID()
+      var operations: [Operation] = [
+        .split(id: at.id, at: at.offset, newID: tailID, parts: SplitParts(head: head, tail: tail))
+      ]
+      let remaining = lines.dropFirst().map {
+        ParagraphItem(id: document.allocateID(), content: applyingQuoteOffset($0))
+      }
+      if !remaining.isEmpty {
+        operations.append(.insertParagraphs(afterID: at.id, items: remaining))
+        let last = remaining[remaining.count - 1]
+        return (operations, ModelPosition(id: last.id, offset: last.content.length))
+      }
+      return (operations, ModelPosition(id: at.id, offset: head.length))
+    }
+
+    let items = lines.map {
+      ParagraphItem(id: document.allocateID(), content: applyingQuoteOffset($0))
+    }
+    let last = items[items.count - 1]
+    let caret = ModelPosition(id: last.id, offset: last.content.length)
+    if tailIsEmpty {
+      return ([.insertParagraphs(afterID: at.id, items: items)], caret)
+    }
+
+    let (head, tail) = current.split(at: at.offset, tailBlock: current.block.continuation)
+    let tailID = document.allocateID()
+    let operations: [Operation] = [
+      .split(id: at.id, at: at.offset, newID: tailID, parts: SplitParts(head: head, tail: tail)),
+      .insertParagraphs(afterID: at.id, items: items),
+    ]
+    return (operations, caret)
   }
 }
