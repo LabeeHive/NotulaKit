@@ -76,6 +76,17 @@ for lines in timingSizes {
     layout.update(model)
     _ = model.document.exportMarkdown()
   }
+  let incrementalModel = EditorModel(markdown: source, history: makeHistory(groupDelay: 0.5))
+  let incrementalLayout = NoteLayout(width: 480, theme: .standard(dark: false))
+  let incrementalExporter = IncrementalMarkdownExporter()
+  incrementalLayout.update(incrementalModel)
+  _ = incrementalExporter.export(document: incrementalModel.document)
+  incrementalModel.setCaret(TextPosition(paragraph: lines / 2, offset: 3))
+  measure("keystroke: insert + relayout + incremental export", iterations: 200) {
+    incrementalModel.insert("あ")
+    incrementalLayout.update(incrementalModel)
+    _ = incrementalExporter.export(document: incrementalModel.document)
+  }
   measure("keystroke: insert only (model + input rules)", iterations: 200) {
     model.insert("い")
   }

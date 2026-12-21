@@ -49,32 +49,111 @@ public enum MarkdownCodec {
     var references: LinkReferenceTable
   }
 
+  struct ExportLineInfo {
+    var byteRange: Range<Int>
+    var indent: Int
+    var isIncrementalEligible: Bool
+    var effectiveLineEnding: LineEnding
+  }
+
+  struct ExportMapResult {
+    var output: String
+    var lines: [ExportLineInfo]
+    var hasLeadingBOM: Bool
+    var hasLinkReferences: Bool
+    var hasAttachments: Bool
+    var hasFrontmatterCandidateAtStart: Bool
+    var hasProtectedBlockRisk: Bool
+  }
+
   private enum PrintedLine {
     case original(String)
     case units([UInt16])
 
     var containsPipe: Bool {
       switch self {
-      case .original(let string): string.utf8.contains(0x7C)
+      case .original(let string): MarkdownCodec.containsASCIIByte(0x7C, in: string)
       case .units(let units): units.contains(0x7C)
       }
     }
 
     var containsBacktick: Bool {
       switch self {
-      case .original(let string): string.utf8.contains(0x60)
+      case .original(let string): MarkdownCodec.containsASCIIByte(0x60, in: string)
       case .units(let units): units.contains(0x60)
+      }
+    }
+
+    var hasBracket: Bool {
+      switch self {
+      case .original(let string): MarkdownCodec.containsASCIIByte(0x5B, in: string)
+      case .units(let units): units.contains(0x5B)
       }
     }
 
     var hasBracketAndColon: Bool {
       switch self {
-      case .original(let string): string.utf8.contains(0x5B) && string.utf8.contains(0x3A)
+      case .original(let string):
+        MarkdownCodec.containsASCIIByte(0x5B, in: string)
+          && MarkdownCodec.containsASCIIByte(0x3A, in: string)
       case .units(let units): units.contains(0x5B) && units.contains(0x3A)
       }
     }
 
-    var utf8Estimate: Int {
+    var hasReferenceDefinitionCandidate: Bool {
+      switch self {
+      case .original(let string):
+        if let result = string.utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
+          let count = buffer.count
+          var index = 0
+          while index < count {
+            let byte = buffer[index]
+            if byte != 0x20 && byte != 0x09 && byte != 0x3E { break }
+            index += 1
+          }
+          guard index < count, buffer[index] == 0x5B else { return false }
+          index += 1
+          while index + 1 < count {
+            if buffer[index] == 0x5D, buffer[index + 1] == 0x3A { return true }
+            index += 1
+          }
+          return false
+        }) {
+          return result
+        }
+        let utf8 = string.utf8
+        var index = utf8.startIndex
+        let end = utf8.endIndex
+        while index < end {
+          let byte = utf8[index]
+          if byte != 0x20 && byte != 0x09 && byte != 0x3E { break }
+          index = utf8.index(after: index)
+        }
+        guard index < end, utf8[index] == 0x5B else { return false }
+        index = utf8.index(after: index)
+        while index < end {
+          let next = utf8.index(after: index)
+          if next < end, utf8[index] == 0x5D, utf8[next] == 0x3A { return true }
+          index = next
+        }
+        return false
+      case .units(let units):
+        var index = 0
+        let count = units.count
+        while index < count, units[index] == 0x20 || units[index] == 0x09 || units[index] == 0x3E {
+          index += 1
+        }
+        guard index < count, units[index] == 0x5B else { return false }
+        index += 1
+        while index + 1 < count {
+          if units[index] == 0x5D, units[index + 1] == 0x3A { return true }
+          index += 1
+        }
+        return false
+      }
+    }
+
+    var utf8ByteCount: Int {
       switch self {
       case .original(let string): string.utf8.count
       case .units(let units): units.count * 2
@@ -85,13 +164,6 @@ public enum MarkdownCodec {
       switch self {
       case .original(let string): Array(string.utf16)
       case .units(let units): units
-      }
-    }
-
-    func append(to output: inout String) {
-      switch self {
-      case .original(let string): output.append(string)
-      case .units(let units): output.append(String(decoding: units, as: UTF16.self))
       }
     }
   }
@@ -641,6 +713,92 @@ public enum MarkdownCodec {
     _ lines: [LineContent], lineEnding: LineEnding = .lf,
     attachmentAdapters: [any AttachmentSyntaxAdapterProtocol] = []
   ) -> String {
+    exportMarkdownCore(
+      lines, lineEnding: lineEnding, attachmentAdapters: attachmentAdapters,
+      shouldBuildLineMap: false
+    ).output
+  }
+
+  public static func exportFragment(_ lines: [LineContent]) -> String {
+    exportMarkdown(lines)
+  }
+
+  static func exportMarkdownWithLineMap(
+    _ lines: [LineContent], lineEnding: LineEnding = .lf,
+    attachmentAdapters: [any AttachmentSyntaxAdapterProtocol] = []
+  ) -> ExportMapResult {
+    exportMarkdownCore(
+      lines, lineEnding: lineEnding, attachmentAdapters: attachmentAdapters,
+      shouldBuildLineMap: true)
+  }
+
+  static func openingFenceListColumn(_ line: LineContent) -> Int {
+    line.original != nil ? line.originalContentColumn : 0
+  }
+
+  static func leavesFenceContainer(_ line: LineContent, quote: Int, listColumn: Int) -> Bool {
+    if line.block.quote < quote { return true }
+    guard listColumn > 0, let original = line.original else { return false }
+    return BlockSyntax.closesListFence(Array(original.utf16), quote: quote, listColumn: listColumn)
+  }
+
+  static func stripQuotes(
+    _ line: [UInt16], limit: Int
+  ) -> (quote: Int, column: Int, rest: [UInt16]) {
+    var i = 0
+    var quote = 0
+    var column = 0
+    var leftoverQuoteTab = 0
+    while quote < limit {
+      var j = i
+      var spaces = leftoverQuoteTab
+      while j < line.count, line[j] == 0x20, spaces < 3 {
+        j += 1
+        spaces += 1
+      }
+      guard j < line.count, line[j] == 0x3E else { break }
+      j += 1
+      column += spaces + 1
+      leftoverQuoteTab = 0
+      if j < line.count, line[j] == 0x20 || line[j] == 0x09 {
+        if line[j] == 0x09 { leftoverQuoteTab = 3 - column % 4 }
+        column += 1
+        j += 1
+      }
+      i = j
+      quote += 1
+    }
+    let rest = [UInt16](repeating: 0x20, count: leftoverQuoteTab) + Array(line[i...])
+    return (quote, column, rest)
+  }
+
+  static func resolvedSpans(
+    for line: LineContent, references: LinkReferenceTable
+  ) -> [InlineSpan] {
+    guard !line.linkReferences.isEmpty, !references.isEmpty else { return line.spans }
+    let refByRange = Dictionary(
+      line.linkReferences.map { ($0.range, $0.kind) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    var isChanged = false
+    let updated = line.spans.map { span -> InlineSpan in
+      guard case .link(let url, let title) = span.style,
+        let kind = refByRange[span.range],
+        let resolved = references.resolve(for: Array(kind.rawLabel.utf16)[...])
+      else { return span }
+      if resolved.destination == url && resolved.title == title { return span }
+      isChanged = true
+      return InlineSpan(span.range, .link(resolved.destination, title: resolved.title))
+    }
+    guard isChanged else { return line.spans }
+    return LineContent.canonical(updated, text: line.text, block: line.block)
+  }
+
+  private static func exportMarkdownCore(
+    _ lines: [LineContent], lineEnding: LineEnding,
+    attachmentAdapters: [any AttachmentSyntaxAdapterProtocol],
+    shouldBuildLineMap: Bool
+  ) -> ExportMapResult {
     var printed: [PrintedLine] = []
     printed.reserveCapacity(lines.count)
     var inserted: [Int: [[UInt16]]] = [:]
@@ -659,6 +817,19 @@ public enum MarkdownCodec {
     var bracketLines: [(index: Int, indent: Int, isOriginal: Bool)] = []
     var continuationIndents = [Int](repeating: 0, count: lines.count)
     var paragraphRunEligible = [Bool](repeating: false, count: lines.count)
+    var lineEligible = shouldBuildLineMap ? [Bool](repeating: false, count: lines.count) : []
+    var lineIndents = shouldBuildLineMap ? [Int](repeating: 0, count: lines.count) : []
+    var hasAttachments = false
+    var hasProtectedBlockRisk = false
+    var hasFrontmatterCandidateAtStart = false
+    if shouldBuildLineMap, let first = lines.first, first.block.quote == 0 {
+      if first.block.kind == .rule {
+        hasFrontmatterCandidateAtStart = true
+      } else if first.block.kind == .paragraph {
+        let firstUnits = first.original.map { Array($0.utf16) } ?? first.text
+        hasFrontmatterCandidateAtStart = FrontmatterBlock.isOpeningDelimiter(firstUnits)
+      }
+    }
     var exportedDefinitions = ExportedDefinitionTracker()
     var cachedRawReferences: LinkReferenceTable?
     func rawReferences() -> LinkReferenceTable {
@@ -677,6 +848,10 @@ public enum MarkdownCodec {
     var isPreviousSetextCandidate = false
     var previousSetextQuote = 0
     for (index, line) in lines.enumerated() {
+      if shouldBuildLineMap, line.block.kind.isAttachment {
+        hasAttachments = true
+      }
+      let wasAfterProtectedBlock = protectedBlock != nil
       if let active = protectedBlock {
         if line.block.quote < active.quote {
           protectedBlock = nil
@@ -742,8 +917,8 @@ public enum MarkdownCodec {
           continue
         }
       }
-      let previous = index > 0 ? lines[index - 1] : nil
-      let paragraph = continuingParagraph(after: previous, columns: columns)
+      let paragraph =
+        index > 0 ? continuingParagraph(after: lines[index - 1], columns: columns) : nil
       let listIndent = listIndent(for: line.block, columns: columns, listQuote: listQuote)
       if let marker = fenceOpen {
         if leavesFenceContainer(line, quote: fenceQuote, listColumn: fenceListColumn) {
@@ -761,7 +936,10 @@ public enum MarkdownCodec {
       }
       if index > 0, lines[index - 1].block.kind.isVerbatim, line.block.kind.isAlert {
         inserted[index, default: []].append([])
-      } else if index > 0, let blank = separatorBefore(index, in: lines) {
+      } else if index > 0,
+        lines[index - 1].block.kind.isTable || line.block.kind.isAlert,
+        let blank = separatorBefore(index, in: lines)
+      {
         inserted[index, default: []].append(blank)
       } else if fenceOpen == nil, let paragraph, line.block.kind == .code,
         line.block.quote <= paragraph.quote
@@ -992,11 +1170,11 @@ public enum MarkdownCodec {
         isMultilineSetextOriginal(original)
       {
         let wouldLazyContinue =
-          inserted[index] == nil && paragraph != nil
-          && effective.block.quote < paragraph!.quote
+          inserted[index] == nil
+          && paragraph.map { effective.block.quote < $0.quote } == true
         let wouldBeTableRow =
-          inserted[index] == nil && previous?.block.kind.isTable == true
-          && previous?.block.quote == effective.block.quote
+          inserted[index] == nil && index > 0 && lines[index - 1].block.kind.isTable
+          && lines[index - 1].block.quote == effective.block.quote
         if wouldLazyContinue || wouldBeTableRow {
           effective = LineContent(
             text: line.text, spans: line.spans, block: line.block,
@@ -1030,21 +1208,40 @@ public enum MarkdownCodec {
         if fenceOpen == nil, protectedBlock == nil, effective.block.kind == .paragraph,
           effective.spans.isEmpty
         {
-          let content = stripQuotes(Array(original.utf16), limit: effective.block.quote).rest
-          if let opened = openingProtectedBlock(
-            for: content, quote: effective.block.quote,
-            hasClosingMath: {
-              hasClosingMathLine(in: lines, after: index, quote: effective.block.quote)
-            },
-            hasClosingObsidianComment: {
-              hasClosingObsidianCommentLine(in: lines, after: index, quote: effective.block.quote)
-            })
-          {
-            hasOpenedProtectedBlock = true
-            if !opened.closesOnSameLine {
-              protectedBlock = ProtectedBlock(kind: opened.kind, quote: effective.block.quote)
+          let hasProtectedPrefix = mayOpenProtectedBlock(original)
+          if shouldBuildLineMap, hasProtectedPrefix, mayStartMathOrObsidianComment(original) {
+            hasProtectedBlockRisk = true
+          }
+          if hasProtectedPrefix {
+            let content = stripQuotes(Array(original.utf16), limit: effective.block.quote).rest
+            if let opened = openingProtectedBlock(
+              for: content, quote: effective.block.quote,
+              hasClosingMath: {
+                hasClosingMathLine(in: lines, after: index, quote: effective.block.quote)
+              },
+              hasClosingObsidianComment: {
+                hasClosingObsidianCommentLine(
+                  in: lines, after: index, quote: effective.block.quote)
+              })
+            {
+              hasOpenedProtectedBlock = true
+              if !opened.closesOnSameLine {
+                protectedBlock = ProtectedBlock(kind: opened.kind, quote: effective.block.quote)
+              }
+            } else if effective.originalParagraphIndent == nil, hasParagraphContent(effective.text)
+            {
+              let parsed = InlineParser.parse(content)
+              if parsed.text != effective.text
+                || InlinePrinter.canonicalSpans(parsed.spans, text: parsed.text) != effective.spans
+              {
+                effective = LineContent(
+                  text: line.text, spans: line.spans, block: line.block,
+                  linkReferences: line.linkReferences, inlineDelimiters: line.inlineDelimiters,
+                  inlineSources: line.inlineSources, inlineLinkFormats: line.inlineLinkFormats)
+              }
             }
           } else if effective.originalParagraphIndent == nil, hasParagraphContent(effective.text) {
+            let content = stripQuotes(Array(original.utf16), limit: effective.block.quote).rest
             let parsed = InlineParser.parse(content)
             if parsed.text != effective.text
               || InlinePrinter.canonicalSpans(parsed.spans, text: parsed.text) != effective.spans
@@ -1059,13 +1256,14 @@ public enum MarkdownCodec {
         if fenceOpen == nil, protectedBlock == nil, !hasOpenedProtectedBlock,
           effective.block.kind == .paragraph, let preserved = effective.original
         {
-          let hasContinuingParagraph = continuesParagraphAfter(index, in: lines)
-          if effective.block.hardBreak != .none, !hasContinuingParagraph {
-            effective = LineContent(
-              text: line.text, spans: line.spans, block: line.block,
-              linkReferences: line.linkReferences, inlineDelimiters: line.inlineDelimiters,
-              inlineSources: line.inlineSources, inlineLinkFormats: line.inlineLinkFormats)
-          } else if effective.block.hardBreak == .none, hasContinuingParagraph {
+          if effective.block.hardBreak != .none {
+            if !continuesParagraphAfter(index, in: lines) {
+              effective = LineContent(
+                text: line.text, spans: line.spans, block: line.block,
+                linkReferences: line.linkReferences, inlineDelimiters: line.inlineDelimiters,
+                inlineSources: line.inlineSources, inlineLinkFormats: line.inlineLinkFormats)
+            }
+          } else if preserved.utf8.last == 0x5C, continuesParagraphAfter(index, in: lines) {
             let stripped = stripQuotes(Array(preserved.utf16), limit: effective.block.quote).rest
             if trailingBackslashCount(in: stripped) % 2 == 1,
               !isRawDefinitionPair(at: index),
@@ -1092,6 +1290,7 @@ public enum MarkdownCodec {
           if fenceOpen == nil, protectedBlock == nil, !hasOpenedProtectedBlock,
             effective.block.kind == .paragraph, isPreviousSetextCandidate,
             previousSetextQuote == effective.block.quote, inserted[index] == nil,
+            mayBeSetextUnderline(preserved),
             let escaped = escapeSetextUnderlineIfNeeded(
               Array(preserved.utf16), quote: effective.block.quote,
               isPreviousLinkRefDef: {
@@ -1110,23 +1309,61 @@ public enum MarkdownCodec {
           if fenceOpen == nil, protectedBlock == nil, !effective.block.kind.isVerbatim,
             effective.block.kind != .rule,
             !(effective.block.kind.isTable && !effective.block.kind.isTableCells),
-            !effective.block.kind.isAlert, preserved.utf8.contains(0x5B)
+            !effective.block.kind.isAlert, containsASCIIByte(0x5B, in: preserved)
           {
             bracketLines.append((index, preservedIndent, true))
           }
-          printed.append(.original(preserved))
+          let printedItem = PrintedLine.original(preserved)
+          printed.append(printedItem)
+          if shouldBuildLineMap {
+            lineIndents[index] = preservedIndent
+            if fenceOpen == nil, protectedBlock == nil, !wasAfterProtectedBlock,
+              !hasOpenedProtectedBlock, inserted[index] == nil,
+              !(index > 0 && lines[index - 1].block.kind.isTable),
+              !effective.block.isListContinuation, effective.block.hardBreak == .none,
+              effective.literalContext == .none,
+              effective.originalQuote == effective.block.quote,
+              !printedItem.containsPipe, !printedItem.containsBacktick,
+              !effective.spans.contains(where: { $0.style == .code })
+            {
+              switch effective.block.kind {
+              case .paragraph:
+                if effective.originalParagraphIndent == 0, hasParagraphContent(effective.text),
+                  let firstByte = firstNonQuoteByte(preserved, quoteLimit: effective.block.quote),
+                  firstByte != 0x20, firstByte != 0x09
+                {
+                  lineEligible[index] = true
+                }
+              case .heading:
+                if !isMultilineSetextOriginal(preserved) {
+                  lineEligible[index] = true
+                }
+              case .bullet, .ordered:
+                let width = BlockSyntax.markerWidth(effective.block.kind)
+                if effective.originalLeadingSpaces == preservedIndent,
+                  effective.originalContentColumn == preservedIndent + width,
+                  effective.block.kind.task != nil
+                    || (effective.originalParagraphIndent != nil
+                      && hasParagraphContent(effective.text))
+                {
+                  lineEligible[index] = true
+                }
+              default:
+                break
+              }
+            }
+          }
           paragraphRunEligible[index] =
             fenceOpen == nil && protectedBlock == nil && !hasOpenedProtectedBlock
             && effective.block.kind == .paragraph
             && (hasParagraphContent(effective.text) || effective.block.hardBreak == .backslash
               || effective.originalParagraphIndent != nil)
           if fenceOpen == nil, protectedBlock == nil, effective.block.kind == .paragraph,
-            !effective.block.isListContinuation
+            !effective.block.isListContinuation, !columns.isEmpty,
+            let first = firstNonQuoteByte(preserved, quoteLimit: effective.block.quote),
+            first != 0x20 && first != 0x09
           {
-            let stripped = stripQuotes(Array(preserved.utf16), limit: effective.block.quote).rest
-            if let first = stripped.first, first != 0x20 && first != 0x09 {
-              columns.removeAll()
-            }
+            columns.removeAll()
           }
           trackColumns(line: line, columns: &columns)
           isPreviousSetextCandidate =
@@ -1145,6 +1382,11 @@ public enum MarkdownCodec {
         continuationIndent = columns[effective.block.depth]
       } else {
         continuationIndent = nil
+      }
+      if shouldBuildLineMap, fenceOpen == nil, protectedBlock == nil,
+        effective.block.kind == .paragraph, mayStartMathOrObsidianComment(effective.text)
+      {
+        hasProtectedBlockRisk = true
       }
       if fenceOpen == nil, protectedBlock == nil, continuationIndent == nil,
         effective.block.kind == .paragraph, effective.spans.isEmpty,
@@ -1172,7 +1414,11 @@ public enum MarkdownCodec {
           listQuote = effective.block.quote
           isPreviousSetextCandidate = false
           continue
-        } else if let lessThan = effective.text.firstIndex(of: 0x3C) {
+        }
+        if shouldBuildLineMap {
+          hasProtectedBlockRisk = true
+        }
+        if let lessThan = effective.text.firstIndex(of: 0x3C) {
           let prefix = BlockSyntax.prefix(
             for: effective.block, indent: 0, isEmpty: effective.text.isEmpty)
           var escaped = MarkdownLine.printBody(effective) ?? effective.text
@@ -1317,9 +1563,41 @@ public enum MarkdownCodec {
       {
         bracketLines.append((index, indent, false))
       }
-      printed.append(.units(output))
+      let printedItem = PrintedLine.units(output)
+      printed.append(printedItem)
+      if shouldBuildLineMap {
+        lineIndents[index] = indent
+        if fenceOpen == nil, protectedBlock == nil, !wasAfterProtectedBlock,
+          inserted[index] == nil,
+          !(index > 0 && lines[index - 1].block.kind.isTable),
+          !effective.block.isListContinuation, effective.block.hardBreak == .none,
+          effective.literalContext == .none, markerPadding == 0,
+          !printedItem.containsPipe, !printedItem.containsBacktick,
+          !effective.spans.contains(where: { $0.style == .code })
+        {
+          switch effective.block.kind {
+          case .paragraph:
+            if hasParagraphContent(effective.text),
+              let firstText = effective.text.first, firstText != 0x20, firstText != 0x09
+            {
+              let stripped = stripQuotes(output, limit: effective.block.quote).rest
+              if let firstPrinted = stripped.first, firstPrinted != 0x20, firstPrinted != 0x09 {
+                lineEligible[index] = true
+              }
+            }
+          case .heading:
+            lineEligible[index] = true
+          case .bullet, .ordered:
+            if effective.block.kind.task != nil || hasParagraphContent(effective.text) {
+              lineEligible[index] = true
+            }
+          default:
+            break
+          }
+        }
+      }
       if fenceOpen == nil, protectedBlock == nil, effective.block.kind == .paragraph,
-        !effective.block.isListContinuation
+        !effective.block.isListContinuation, !columns.isEmpty
       {
         let stripped = stripQuotes(output, limit: effective.block.quote).rest
         if let first = stripped.first, first != 0x20 && first != 0x09 {
@@ -1356,25 +1634,32 @@ public enum MarkdownCodec {
       }
       printed[index + 1] = .units(escaped)
     }
+    var exportedReferences = LinkReferenceTable.empty
     if hasEditedLine, !bracketLines.isEmpty {
-      let printedUnits = printed.map { $0.toUnits() }
-      let exportedReferences = LinkReferenceTable.collect(printedUnits)
-      let hasPreservedLink = bracketLines.contains { candidate in
-        candidate.isOriginal
-          && lines[candidate.index].spans.contains {
-            if case .link = $0.style { true } else { false }
-          }
+      var printedUnits: [[UInt16]]?
+      if printed.contains(where: \.hasReferenceDefinitionCandidate) {
+        let units = printed.map { $0.toUnits() }
+        printedUnits = units
+        exportedReferences = LinkReferenceTable.collect(units)
       }
-      if !exportedReferences.isEmpty || hasPreservedLink {
+      let shouldCheckAll = !exportedReferences.isEmpty
+      let hasPreservedReferenceLink =
+        !shouldCheckAll
+        && bracketLines.contains { candidate in
+          candidate.isOriginal && mayHaveReferenceLink(lines[candidate.index])
+        }
+      if shouldCheckAll || hasPreservedReferenceLink {
         for (index, indent, isOriginal) in bracketLines {
           let line = lines[index]
+          if !shouldCheckAll, isOriginal, !mayHaveReferenceLink(line) { continue }
           if exportedReferences.isDefinitionLine(index) { continue }
+          let lineUnits = printedUnits?[index] ?? printed[index].toUnits()
           let lineReferences = exportedReferences
           let expectedSpans = resolvedSpans(for: line, references: lineReferences)
           let needsReferenceReprint =
             !isOriginal && hasResolvableLinkReference(in: line, references: lineReferences)
           if line.block.kind.isTableCells {
-            let syntax = BlockSyntax.parse(printedUnits[index], fence: nil)
+            let syntax = BlockSyntax.parse(lineUnits, fence: nil)
             let body = BlockSyntax.trim(syntax.content)
             let rawCells = TableSyntax.cells(body) ?? [body]
             let columnCount = TableSyntax.cellRanges(line.text).count
@@ -1405,18 +1690,18 @@ public enum MarkdownCodec {
           let listColumns = line.block.kind.isList ? [indent] : []
           let contentUnits: [UInt16]
           if isOriginal, case .heading = line.block.kind,
-            let firstLine = firstPhysicalLineIfMultiline(printedUnits[index])
+            let firstLine = firstPhysicalLineIfMultiline(lineUnits)
           {
             contentUnits = BlockSyntax.trim(stripQuotes(firstLine, limit: line.block.quote).rest)
           } else if line.block.kind == .paragraph, line.block.isListContinuation,
             continuationIndents[index] > 0
           {
-            let stripped = stripQuotes(printedUnits[index], limit: line.block.quote)
+            let stripped = stripQuotes(lineUnits, limit: line.block.quote)
             contentUnits = stripLeadingColumns(
               stripped.rest, count: continuationIndents[index], startColumn: stripped.column)
           } else {
             let syntax = BlockSyntax.parse(
-              printedUnits[index], fence: nil, continuingParagraphIn: nil,
+              lineUnits, fence: nil, continuingParagraphIn: nil,
               listColumns: listColumns, listQuote: line.block.quote)
             contentUnits = syntax.content
           }
@@ -1496,91 +1781,119 @@ public enum MarkdownCodec {
     }
     verifyMultilineCodeSpans(
       lines: lines, printed: &printed, inserted: inserted,
-      paragraphRunEligible: paragraphRunEligible, continuationIndents: continuationIndents)
-    var estimatedBytes = printed.count * 2 + (lines.first?.hasLeadingBOM == true ? 3 : 0)
-    for item in printed { estimatedBytes += item.utf8Estimate }
-    var output = ""
-    output.reserveCapacity(estimatedBytes)
-    if lines.first?.hasLeadingBOM == true { output.append("\u{FEFF}") }
-    for (index, line) in printed.enumerated() {
-      let separator =
-        index > 0 ? (lines[index - 1].originalLineEnding ?? lineEnding) : lineEnding
-      if index > 0 { output.append(separator.string) }
-      if let extras = inserted[index] {
+      paragraphRunEligible: paragraphRunEligible, continuationIndents: continuationIndents,
+      lineEligible: &lineEligible)
+    let hasLeadingBOM = lines.first?.hasLeadingBOM == true
+    for index in printed.indices {
+      if case .units(let units) = printed[index] {
+        printed[index] = .original(String(decoding: units, as: UTF16.self))
+      }
+    }
+    var renderedInserted: [Int: [String]] = [:]
+    if !inserted.isEmpty {
+      renderedInserted.reserveCapacity(inserted.count)
+      for (key, extras) in inserted {
+        renderedInserted[key] = extras.map { String(decoding: $0, as: UTF16.self) }
+      }
+    }
+    var totalBytes = hasLeadingBOM ? 3 : 0
+    for index in printed.indices {
+      let separator = index > 0 ? (lines[index - 1].originalLineEnding ?? lineEnding) : lineEnding
+      let separatorBytes = separator == .crlf ? 2 : 1
+      if index > 0 { totalBytes += separatorBytes }
+      if let extras = renderedInserted[index] {
         for extra in extras {
-          output.append(String(decoding: extra, as: UTF16.self))
-          output.append(separator.string)
+          totalBytes += extra.utf8.count + separatorBytes
         }
       }
-      line.append(to: &output)
+      totalBytes += printed[index].utf8ByteCount
     }
-    return output
-  }
-
-  public static func exportFragment(_ lines: [LineContent]) -> String {
-    exportMarkdown(lines)
-  }
-
-  static func openingFenceListColumn(_ line: LineContent) -> Int {
-    line.original != nil ? line.originalContentColumn : 0
-  }
-
-  static func leavesFenceContainer(_ line: LineContent, quote: Int, listColumn: Int) -> Bool {
-    if line.block.quote < quote { return true }
-    guard listColumn > 0, let original = line.original else { return false }
-    return BlockSyntax.closesListFence(Array(original.utf16), quote: quote, listColumn: listColumn)
-  }
-
-  static func stripQuotes(
-    _ line: [UInt16], limit: Int
-  ) -> (quote: Int, column: Int, rest: [UInt16]) {
-    var i = 0
-    var quote = 0
-    var column = 0
-    var leftoverQuoteTab = 0
-    while quote < limit {
-      var j = i
-      var spaces = leftoverQuoteTab
-      while j < line.count, line[j] == 0x20, spaces < 3 {
-        j += 1
-        spaces += 1
+    if shouldBuildLineMap {
+      for insertedIndex in inserted.keys {
+        if insertedIndex < lineEligible.count {
+          lineEligible[insertedIndex] = false
+        }
+        if insertedIndex > 0, insertedIndex - 1 < lineEligible.count {
+          lineEligible[insertedIndex - 1] = false
+        }
       }
-      guard j < line.count, line[j] == 0x3E else { break }
-      j += 1
-      column += spaces + 1
-      leftoverQuoteTab = 0
-      if j < line.count, line[j] == 0x20 || line[j] == 0x09 {
-        if line[j] == 0x09 { leftoverQuoteTab = 3 - column % 4 }
-        column += 1
-        j += 1
+      var lineInfos: [ExportLineInfo] = []
+      lineInfos.reserveCapacity(printed.count)
+      let output = String(unsafeUninitializedCapacity: totalBytes) { destination in
+        guard let base = destination.baseAddress else { return 0 }
+        var offset = 0
+        if hasLeadingBOM {
+          base[0] = 0xEF
+          base[1] = 0xBB
+          base[2] = 0xBF
+          offset = 3
+        }
+        for index in printed.indices {
+          let separator =
+            index > 0 ? (lines[index - 1].originalLineEnding ?? lineEnding) : lineEnding
+          if index > 0 {
+            offset += writeLineEnding(separator, to: base + offset)
+          }
+          if let extras = renderedInserted[index] {
+            for extra in extras {
+              offset += writeStringUTF8(extra, to: base + offset)
+              offset += writeLineEnding(separator, to: base + offset)
+            }
+          }
+          let start = offset
+          if case .original(let string) = printed[index] {
+            offset += writeStringUTF8(string, to: base + offset)
+          }
+          let end = offset
+          lineInfos.append(
+            ExportLineInfo(
+              byteRange: start..<end, indent: lineIndents[index],
+              isIncrementalEligible: lineEligible[index],
+              effectiveLineEnding: lines[index].originalLineEnding ?? lineEnding))
+        }
+        return offset
       }
-      i = j
-      quote += 1
+      let hasLinkReferences =
+        !exportedReferences.isEmpty
+        || printed.contains(where: \.hasReferenceDefinitionCandidate)
+        || lines.contains(where: mayHaveReferenceLink)
+      return ExportMapResult(
+        output: output, lines: lineInfos, hasLeadingBOM: hasLeadingBOM,
+        hasLinkReferences: hasLinkReferences, hasAttachments: hasAttachments,
+        hasFrontmatterCandidateAtStart: hasFrontmatterCandidateAtStart,
+        hasProtectedBlockRisk: hasProtectedBlockRisk)
     }
-    let rest = [UInt16](repeating: 0x20, count: leftoverQuoteTab) + Array(line[i...])
-    return (quote, column, rest)
-  }
-
-  static func resolvedSpans(
-    for line: LineContent, references: LinkReferenceTable
-  ) -> [InlineSpan] {
-    guard !line.linkReferences.isEmpty, !references.isEmpty else { return line.spans }
-    let refByRange = Dictionary(
-      line.linkReferences.map { ($0.range, $0.kind) },
-      uniquingKeysWith: { first, _ in first }
-    )
-    var isChanged = false
-    let updated = line.spans.map { span -> InlineSpan in
-      guard case .link(let url, let title) = span.style,
-        let kind = refByRange[span.range],
-        let resolved = references.resolve(for: Array(kind.rawLabel.utf16)[...])
-      else { return span }
-      if resolved.destination == url && resolved.title == title { return span }
-      isChanged = true
-      return InlineSpan(span.range, .link(resolved.destination, title: resolved.title))
+    let output = String(unsafeUninitializedCapacity: totalBytes) { destination in
+      guard let base = destination.baseAddress else { return 0 }
+      var offset = 0
+      if hasLeadingBOM {
+        base[0] = 0xEF
+        base[1] = 0xBB
+        base[2] = 0xBF
+        offset = 3
+      }
+      for index in printed.indices {
+        let separator =
+          index > 0 ? (lines[index - 1].originalLineEnding ?? lineEnding) : lineEnding
+        if index > 0 {
+          offset += writeLineEnding(separator, to: base + offset)
+        }
+        if let extras = renderedInserted[index] {
+          for extra in extras {
+            offset += writeStringUTF8(extra, to: base + offset)
+            offset += writeLineEnding(separator, to: base + offset)
+          }
+        }
+        if case .original(let string) = printed[index] {
+          offset += writeStringUTF8(string, to: base + offset)
+        }
+      }
+      return offset
     }
-    guard isChanged else { return line.spans }
-    return LineContent.canonical(updated, text: line.text, block: line.block)
+    return ExportMapResult(
+      output: output, lines: [], hasLeadingBOM: hasLeadingBOM,
+      hasLinkReferences: false, hasAttachments: false,
+      hasFrontmatterCandidateAtStart: false, hasProtectedBlockRisk: false)
   }
 
   private static func isAlertHeader(_ units: [UInt16]) -> Bool {
@@ -1860,34 +2173,37 @@ public enum MarkdownCodec {
       openIndex = nil
       listColumn = 0
     }
-    for (index, line) in lines.enumerated() {
-      if openIndex != nil, leavesFenceContainer(line, quote: quote, listColumn: listColumn) {
+    for index in lines.indices {
+      if openIndex != nil,
+        leavesFenceContainer(lines[index], quote: quote, listColumn: listColumn)
+      {
         finish()
       }
-      switch line.block.kind {
+      switch lines[index].block.kind {
       case .fence(let current):
         if openIndex != nil {
           finish()
         } else {
           openIndex = index
           unit = current.first ?? "`"
-          if unit == "`", line.text.contains(0x60) { unit = "~" }
+          if unit == "`", lines[index].text.contains(0x60) { unit = "~" }
           length = current.count
           needed = 0
-          quote = line.block.quote
-          indent = openingFenceIndent(line)
-          listColumn = openingFenceListColumn(line)
+          quote = lines[index].block.quote
+          indent = openingFenceIndent(lines[index])
+          listColumn = openingFenceListColumn(lines[index])
         }
       case .code:
         guard openIndex != nil else { continue }
-        let body = [UInt16](repeating: 0x20, count: max(0, indent - listColumn)) + line.text
-        if let run = BlockSyntax.fenceRun(body), Character(Unicode.Scalar(run.unit)!) == unit,
+        let body = [UInt16](repeating: 0x20, count: max(0, indent - listColumn)) + lines[index].text
+        if let run = BlockSyntax.fenceRun(body),
+          let runScalar = Unicode.Scalar(run.unit), Character(runScalar) == unit,
           run.hasOnlyTrailingWhitespace
         {
           needed = max(needed, run.length)
         }
       default:
-        finish()
+        if openIndex != nil { finish() }
       }
     }
     finish()
@@ -2177,17 +2493,23 @@ public enum MarkdownCodec {
       hasParagraphContent(next.text) || next.block.hardBreak == .backslash
     else { return false }
     if next.spans.isEmpty {
-      let nextContent =
-        next.original.map { stripQuotes(Array($0.utf16), limit: next.block.quote).rest }
-        ?? next.text
-      if openingProtectedBlock(
-        for: nextContent, quote: next.block.quote,
-        hasClosingMath: {
-          hasClosingMathLine(in: lines, after: index + 1, quote: next.block.quote)
-        },
-        hasClosingObsidianComment: {
-          hasClosingObsidianCommentLine(in: lines, after: index + 1, quote: next.block.quote)
-        }) != nil
+      let nextContent: [UInt16]?
+      if let original = next.original {
+        nextContent =
+          mayOpenProtectedBlock(original)
+          ? stripQuotes(Array(original.utf16), limit: next.block.quote).rest : nil
+      } else {
+        nextContent = next.text
+      }
+      if let nextContent,
+        openingProtectedBlock(
+          for: nextContent, quote: next.block.quote,
+          hasClosingMath: {
+            hasClosingMathLine(in: lines, after: index + 1, quote: next.block.quote)
+          },
+          hasClosingObsidianComment: {
+            hasClosingObsidianCommentLine(in: lines, after: index + 1, quote: next.block.quote)
+          }) != nil
       {
         return false
       }
@@ -2247,8 +2569,9 @@ public enum MarkdownCodec {
             if backtickLines >= 2 { break }
           }
         }
-        if backtickLines >= 2 {
-          var rawContents = (index..<end).map { paragraphMeta[$0]!.syntax.content }
+        let metas = backtickLines >= 2 ? (index..<end).compactMap { paragraphMeta[$0] } : []
+        if backtickLines >= 2, metas.count == end - index {
+          var rawContents = metas.map(\.syntax.content)
           var parsed = InlineParser.parseParagraph(rawContents, references: references)
           if parsed.contains(where: { $0.isEndingInCodeSpan || $0.isStartingInCodeSpan }) {
             var appliedHardBreaks: [Int: HardBreakKind] = [:]
@@ -2272,7 +2595,7 @@ public enum MarkdownCodec {
                 continue
               }
               hardBreakCandidates.removeValue(forKey: lineIndex)
-              let meta = paragraphMeta[lineIndex]!
+              let meta = metas[offset]
               let hardBreak = appliedHardBreaks[offset] ?? .none
               let block = BlockStyle(
                 kind: .paragraph, depth: meta.depth, quote: meta.syntax.quote, hardBreak: hardBreak,
@@ -2332,12 +2655,16 @@ public enum MarkdownCodec {
     printed: inout [PrintedLine],
     inserted: [Int: [[UInt16]]],
     paragraphRunEligible: [Bool],
-    continuationIndents: [Int]
+    continuationIndents: [Int],
+    lineEligible: inout [Bool]
   ) {
     var cachedReferences: LinkReferenceTable?
     func referencesForPrinted() -> LinkReferenceTable {
       if let cached = cachedReferences { return cached }
-      let table = LinkReferenceTable.collect(printed.map { $0.toUnits() })
+      let table =
+        printed.contains(where: \.hasReferenceDefinitionCandidate)
+        ? LinkReferenceTable.collect(printed.map { $0.toUnits() })
+        : .empty
       cachedReferences = table
       return table
     }
@@ -2359,8 +2686,13 @@ public enum MarkdownCodec {
           printed[k].containsBacktick || lines[k].spans.contains { $0.style == .code }
         }
         if hasBacktickOrCode {
+          if !lineEligible.isEmpty {
+            for k in index..<end {
+              lineEligible[k] = false
+            }
+          }
           let hasBracket = (index..<end).contains { k in
-            printed[k].toUnits().contains(0x5B)
+            printed[k].hasBracket
           }
           let table = hasBracket ? referencesForPrinted() : LinkReferenceTable.empty
           var subStart = index
@@ -2451,6 +2783,164 @@ public enum MarkdownCodec {
         printed[k] = .units(rewritten)
       }
     }
+  }
+
+  private static func containsASCIIByte(_ byte: UInt8, in string: String) -> Bool {
+    if let found = string.utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
+      guard let base = buffer.baseAddress, !buffer.isEmpty else { return false }
+      return memchr(base, Int32(byte), buffer.count) != nil
+    }) {
+      return found
+    }
+    return string.utf8.contains(byte)
+  }
+
+  private static func writeLineEnding(
+    _ lineEnding: LineEnding, to destination: UnsafeMutablePointer<UInt8>
+  ) -> Int {
+    switch lineEnding {
+    case .lf:
+      destination.initialize(to: 0x0A)
+      return 1
+    case .crlf:
+      destination.initialize(to: 0x0D)
+      (destination + 1).initialize(to: 0x0A)
+      return 2
+    case .cr:
+      destination.initialize(to: 0x0D)
+      return 1
+    }
+  }
+
+  private static func writeStringUTF8(
+    _ string: String, to destination: UnsafeMutablePointer<UInt8>
+  ) -> Int {
+    if let count = string.utf8.withContiguousStorageIfAvailable({ buffer -> Int in
+      guard let base = buffer.baseAddress, !buffer.isEmpty else { return 0 }
+      destination.initialize(from: base, count: buffer.count)
+      return buffer.count
+    }) {
+      return count
+    }
+    var offset = 0
+    for byte in string.utf8 {
+      (destination + offset).initialize(to: byte)
+      offset += 1
+    }
+    return offset
+  }
+
+  private static func mayHaveReferenceLink(_ line: LineContent) -> Bool {
+    if !line.linkReferences.isEmpty { return true }
+    guard
+      line.spans.contains(where: {
+        if case .link = $0.style { true } else { false }
+      })
+    else {
+      return false
+    }
+    guard let original = line.original else { return false }
+    return hasNonInlineClosingBracket(original, hasTaskMarker: line.block.kind.task != nil)
+  }
+
+  private static func hasNonInlineClosingBracket(
+    _ original: String, hasTaskMarker: Bool
+  ) -> Bool {
+    if let result = original.utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
+      let count = buffer.count
+      var shouldSkipTaskBracket = hasTaskMarker
+      for index in 0..<count where buffer[index] == 0x5D {
+        if shouldSkipTaskBracket {
+          shouldSkipTaskBracket = false
+        } else if index + 1 == count || buffer[index + 1] != 0x28 {
+          return true
+        }
+      }
+      return false
+    }) {
+      return result
+    }
+    let utf8 = original.utf8
+    var index = utf8.startIndex
+    let end = utf8.endIndex
+    var shouldSkipTaskBracket = hasTaskMarker
+    while index < end {
+      if utf8[index] == 0x5D {
+        if shouldSkipTaskBracket {
+          shouldSkipTaskBracket = false
+        } else {
+          let next = utf8.index(after: index)
+          if next == end || utf8[next] != 0x28 {
+            return true
+          }
+        }
+      }
+      index = utf8.index(after: index)
+    }
+    return false
+  }
+
+  private static func mayOpenProtectedBlock(_ original: String) -> Bool {
+    for byte in original.utf8 {
+      if byte == 0x20 || byte == 0x09 || byte == 0x3E { continue }
+      return byte == 0x24 || byte == 0x25 || byte == 0x3C
+    }
+    return false
+  }
+
+  private static func mayStartMathOrObsidianComment(_ original: String) -> Bool {
+    for byte in original.utf8 {
+      if byte == 0x20 || byte == 0x09 || byte == 0x3E { continue }
+      return byte == 0x24 || byte == 0x25
+    }
+    return false
+  }
+
+  private static func mayStartMathOrObsidianComment(_ units: [UInt16]) -> Bool {
+    for unit in units {
+      if unit == 0x20 || unit == 0x09 || unit == 0x3E { continue }
+      return unit == 0x24 || unit == 0x25
+    }
+    return false
+  }
+
+  private static func mayBeSetextUnderline(_ original: String) -> Bool {
+    for byte in original.utf8 {
+      if byte == 0x20 || byte == 0x09 || byte == 0x3E { continue }
+      return byte == 0x3D || byte == 0x2D
+    }
+    return false
+  }
+
+  private static func firstNonQuoteByte(_ original: String, quoteLimit: Int) -> UInt8? {
+    if quoteLimit == 0 { return original.utf8.first }
+    let utf8 = original.utf8
+    var index = utf8.startIndex
+    let end = utf8.endIndex
+    var quote = 0
+    var column = 0
+    var leftoverQuoteTab = 0
+    while quote < quoteLimit {
+      var cursor = index
+      var spaces = leftoverQuoteTab
+      while cursor < end, utf8[cursor] == 0x20, spaces < 3 {
+        cursor = utf8.index(after: cursor)
+        spaces += 1
+      }
+      guard cursor < end, utf8[cursor] == 0x3E else { break }
+      cursor = utf8.index(after: cursor)
+      column += spaces + 1
+      leftoverQuoteTab = 0
+      if cursor < end, utf8[cursor] == 0x20 || utf8[cursor] == 0x09 {
+        if utf8[cursor] == 0x09 { leftoverQuoteTab = 3 - column % 4 }
+        column += 1
+        cursor = utf8.index(after: cursor)
+      }
+      index = cursor
+      quote += 1
+    }
+    if leftoverQuoteTab > 0 { return 0x20 }
+    return index < end ? utf8[index] : nil
   }
 
   private static func hasResolvableLinkReference(
