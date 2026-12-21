@@ -1,111 +1,26 @@
+inherit = [".labee/regula/base.toml"]
 include = [
   "Sources/**/*.swift",
   "Tests/**/*.swift",
   "Examples/**/*.swift",
 ]
-exclude = ["**/.build/**", "**/.build-*/**", "build/**", "out/**"]
+exclude = ["**/.build/**", "**/.build-*/**", "build/**", "out/**", ".labee/**"]
 pending_norms = "enable"
 lua = [
-  "Scripts/regula/comment-allowed-only.lua",
-  "Scripts/regula/no-attach-in-representable-update.lua",
+  "regula/norms/no-attach-in-representable-update.lua",
 ]
-
-[norms.comment-allowed-only]
-allowed = [
-  "^//%s*MARK",
-  "^// Arrange$",
-  "^// Act$",
-  "^// Assert$",
-  "^// Act & Assert$",
-  "^// NOTE: ",
-  "^// regula:",
-  "^// swift%-format%-ignore",
-  "^// swiftlint:",
-]
-
-[norms.nonisolated-extension]
-enabled = true
-
-[norms.protocol-suffix]
-enabled = true
-
-[norms.localization-key-shape]
-enabled = true
-
-[norms.one-type-per-file]
-enabled = true
-count_private = false
-exempt_files = ["main", "Package", "Previews"]
-skip_extension_files = true
-
-[norms.extension-file]
-enabled = true
-
-[norms.extensions-at-end]
-enabled = true
-
-[norms.bool-name-prefix]
-accept_verb_forms = false
-
-[norms.member-order]
-enabled = true
-enforced_style = "sections"
-
-[norms.redundant-type-annotation]
-enforced_style = "inferred"
-
-[norms.final-class]
-enabled = true
-
-[norms.tests-no-xctest]
-enabled = true
-
-[norms.test-name-shape]
-enabled = true
-enforced_style = "segments"
-
-[norms.aaa-markers]
-enabled = true
-
-[norms.preview-present]
-enabled = true
-
-[norms.file-name-matches-type]
-exempt_files = ["main", "Package", "Previews"]
-
-[norms.mark-format]
-severity = "error"
-
-[norms.mark-section-name]
-enabled = true
-
-[norms.policy-shape]
-enabled = true
-
-[norms.unhandled-throwing-task]
-severity = "warning"
 
 [norms.no-print]
-severity = "warning"
-calls = ["print", "debugPrint", "dump"]
 exclude = ["Sources/NotulaPlayground/Main.swift"]
 
-[norms.no-periodic-timer]
-enabled = true
-
 [norms.no-silent-try]
-enabled = true
 include = ["Sources/**/*.swift"]
 
 [norms.no-system-default]
-enabled = true
 include = ["Sources/**/*.swift", "Tests/**/*.swift"]
-composition_names = ["Live", "live"]
 
 [norms.no-default-dependency]
-enabled = true
 include = ["Sources/**/*.swift"]
-composition_names = ["Live", "live"]
 
 [norms.restricted-imports]
 severity = "error"
@@ -127,6 +42,63 @@ include = [
   "Sources/NotulaKitUIKit/**/*.swift",
   "Sources/NotulaKitEditor/**/*.swift",
 ]
+
+[norms.singleton-declaration]
+enabled = true
+
+[norms.guarded-layout-write]
+enabled = true
+
+[norms.no-isolation-escape-hatch]
+enabled = true
+
+[norms.stored-substring-property]
+enabled = true
+
+[norms.fetch-in-loop]
+enabled = true
+
+[norms.foreach-id-self]
+enabled = true
+
+[norms.foreach-computed-data]
+enabled = true
+
+[norms.swiftui-stored-view-closure]
+enabled = true
+
+[norms.prefer-preview-macro]
+enabled = true
+
+[norms.expensive-init-in-body]
+enabled = true
+
+[norms.array-contains-in-loop]
+enabled = true
+
+[norms.anyview]
+enabled = true
+
+[norms.force-unwrapping]
+enabled = true
+
+[norms.implicitly-unwrapped-optional]
+enabled = true
+
+[norms.unowned-variable-capture]
+enabled = true
+
+[norms.modifier-order]
+enabled = true
+
+[norms.log-only-catch]
+enabled = true
+
+[norms.use-early-exit]
+enabled = true
+
+[norms.superfluous-else]
+enabled = true
 
 [[overrides]]
 files = ["Sources/NotulaPlayground/Main.swift"]
@@ -195,6 +167,12 @@ files = ["Sources/NotulaKitUIKit/**"]
 
 [overrides.norms.xcstrings-localization]
 catalog = ["Sources/NotulaKitUIKit/Resources/Localizable.xcstrings"]
+
+[[overrides]]
+files = ["Sources/NotulaPlayground/**"]
+
+[overrides.norms.xcstrings-localization]
+catalog = ["Sources/NotulaPlayground/Resources/Localizable.xcstrings"]
 
 [[overrides]]
 files = ["Sources/NotulaKitEditor/**"]

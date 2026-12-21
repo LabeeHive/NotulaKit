@@ -1,0 +1,3 @@
+[submodule ".labee"]
+	path = .labee
+	url = git@github.com:LabeeHive/standards.git

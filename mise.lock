@@ -3,14 +3,14 @@
 lockfile_version = 5
 
 [[tools."github:corrupt952/regula"]]
-version = "0.3.0"
+version = "0.4.2"
 backend = "github:corrupt952/regula"
-specifiers = ["0.3.0"]
+specifiers = ["0.4.2"]
 
 [tools."github:corrupt952/regula"."platforms.macos-arm64"]
-checksum = "sha256:3348bfca7da64980ad624124613b66b9fe8cf8f60b5435eec853a33bb2a41194"
-url = "https://github.com/corrupt952/regula/releases/download/v0.3.0/regula-v0.3.0-macos-arm64.tar.gz"
-url_api = "https://api.github.com/repos/corrupt952/regula/releases/assets/910200054"
+checksum = "sha256:ecee2d174cef059d885601289003e131c302e1b517b37522261cadaf9e718e86"
+url = "https://github.com/corrupt952/regula/releases/download/v0.4.2/regula-v0.4.2-macos-arm64.tar.gz"
+url_api = "https://api.github.com/repos/corrupt952/regula/releases/assets/912254283"
 provenance = "github-attestations"
 
 [[tools."github:tang3cko/Caim"]]
