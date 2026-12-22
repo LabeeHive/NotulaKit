@@ -22,16 +22,34 @@ public enum EditorTableOperations {
   private struct CellData {
     let text: [UInt16]
     let spans: [InlineSpan]
+    let linkReferences: [LinkReferenceAnnotation]
+    let inlineDelimiters: [InlineDelimiterAnnotation]
     let inlineSources: [InlineSourceAnnotation]
+    let inlineLinkFormats: [InlineLinkFormatAnnotation]
 
     init(
       text: [UInt16],
       spans: [InlineSpan] = [],
-      inlineSources: [InlineSourceAnnotation] = []
+      linkReferences: [LinkReferenceAnnotation] = [],
+      inlineDelimiters: [InlineDelimiterAnnotation] = [],
+      inlineSources: [InlineSourceAnnotation] = [],
+      inlineLinkFormats: [InlineLinkFormatAnnotation] = []
     ) {
       self.text = text
       self.spans = spans
+      self.linkReferences = linkReferences
+      self.inlineDelimiters = inlineDelimiters
       self.inlineSources = inlineSources
+      self.inlineLinkFormats = inlineLinkFormats
+    }
+
+    init(slice: LineContent) {
+      self.text = slice.text
+      self.spans = slice.spans
+      self.linkReferences = slice.linkReferences
+      self.inlineDelimiters = slice.inlineDelimiters
+      self.inlineSources = slice.inlineSources
+      self.inlineLinkFormats = slice.inlineLinkFormats
     }
   }
 
@@ -280,14 +298,17 @@ public enum EditorTableOperations {
     for index in context.startParagraph...context.endParagraph {
       let paragraph = paragraphs[index]
       if index == context.delimiterParagraph {
-        let delimiter = LineContent(
+        var delimiter = LineContent(
           block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: context.quote))
+        delimiter.hasLeadingBOM = paragraph.content.hasLeadingBOM
+        delimiter.originalLineEnding = paragraph.content.originalLineEnding
         operations.append(.setContent(id: paragraph.id, content: delimiter))
         continue
       }
       var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
       cells.remove(at: removeIndex)
-      let updated = buildRow(cells: cells, block: paragraph.content.block)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
       operations.append(.setContent(id: paragraph.id, content: updated))
       if index == currentParagraphIndex {
         caretOffset = cellStartOffset(in: updated.text, column: targetColumn)
@@ -337,8 +358,10 @@ public enum EditorTableOperations {
     }
     alignments[targetColumn] = alignment
     let delimiterParagraph = model.document.paragraphs[context.delimiterParagraph]
-    let updated = LineContent(
+    var updated = LineContent(
       block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: context.quote))
+    updated.hasLeadingBOM = delimiterParagraph.content.hasLeadingBOM
+    updated.originalLineEnding = delimiterParagraph.content.originalLineEnding
     let currentParagraph = model.document.paragraphs[model.caret.paragraph]
     let caretAfter = ModelPosition(id: currentParagraph.id, offset: model.caret.offset)
     return model.run(
@@ -908,14 +931,17 @@ public enum EditorTableOperations {
     for index in context.startParagraph...context.endParagraph {
       let paragraph = paragraphs[index]
       if index == context.delimiterParagraph {
-        let delimiter = LineContent(
+        var delimiter = LineContent(
           block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: context.quote))
+        delimiter.hasLeadingBOM = paragraph.content.hasLeadingBOM
+        delimiter.originalLineEnding = paragraph.content.originalLineEnding
         operations.append(.setContent(id: paragraph.id, content: delimiter))
         continue
       }
       var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
       cells.insert(CellData(text: [], spans: []), at: insertIndex)
-      let updated = buildRow(cells: cells, block: paragraph.content.block)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
       operations.append(.setContent(id: paragraph.id, content: updated))
       if index == currentParagraphIndex {
         caretOffset = cellStartOffset(in: updated.text, column: insertIndex)
@@ -954,14 +980,17 @@ public enum EditorTableOperations {
     for index in context.startParagraph...context.endParagraph {
       let paragraph = paragraphs[index]
       if index == context.delimiterParagraph {
-        let delimiter = LineContent(
+        var delimiter = LineContent(
           block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: context.quote))
+        delimiter.hasLeadingBOM = paragraph.content.hasLeadingBOM
+        delimiter.originalLineEnding = paragraph.content.originalLineEnding
         operations.append(.setContent(id: paragraph.id, content: delimiter))
         continue
       }
       var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
       cells.swapAt(sourceColumn, targetColumn)
-      let updated = buildRow(cells: cells, block: paragraph.content.block)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
       operations.append(.setContent(id: paragraph.id, content: updated))
       if index == currentParagraphIndex {
         caretOffset = cellOffset(
@@ -1003,11 +1032,10 @@ public enum EditorTableOperations {
       headerCells = [CellData](repeating: CellData(text: []), count: columnCount)
       bodyRows = matrix[...]
     }
-    var headerContent = buildRow(
-      cells: headerCells, block: BlockStyle(kind: .tableHeader, quote: quote))
-    if isReusingCurrentParagraph && targetIndex == 0 {
-      headerContent.hasLeadingBOM = paragraph.content.hasLeadingBOM
-    }
+    let headerContent = buildRow(
+      cells: headerCells,
+      block: BlockStyle(kind: .tableHeader, quote: quote),
+      preservingMetadataFrom: isReusingCurrentParagraph ? paragraph.content : nil)
     let delimiterContent = LineContent(
       block: BlockStyle(
         kind: .tableDelimiter(alignments: [TableAlignment](repeating: .none, count: columnCount)),
@@ -1057,12 +1085,14 @@ public enum EditorTableOperations {
     let paragraphs = model.document.paragraphs
     var operations: [Operation] = []
     if additionalColumns > 0 {
+      let delimiterParagraph = paragraphs[context.delimiterParagraph]
       let newAlignments =
         context.alignments + [TableAlignment](repeating: .none, count: additionalColumns)
-      let delimiter = LineContent(
+      var delimiter = LineContent(
         block: BlockStyle(kind: .tableDelimiter(alignments: newAlignments), quote: context.quote))
-      operations.append(
-        .setContent(id: paragraphs[context.delimiterParagraph].id, content: delimiter))
+      delimiter.hasLeadingBOM = delimiterParagraph.content.hasLeadingBOM
+      delimiter.originalLineEnding = delimiterParagraph.content.originalLineEnding
+      operations.append(.setContent(id: delimiterParagraph.id, content: delimiter))
     }
     let anchorParagraph = paragraphs[context.paragraphIndex(forRow: startRow)]
     let anchorParagraphID = anchorParagraph.id
@@ -1083,7 +1113,8 @@ public enum EditorTableOperations {
             sourceRow[offset], newlineMode: newlineMode)
         }
       }
-      let updated = buildRow(cells: cells, block: paragraph.content.block)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
       if updated != paragraph.content {
         operations.append(.setContent(id: paragraph.id, content: updated))
       }
@@ -1170,24 +1201,7 @@ public enum EditorTableOperations {
     cells.reserveCapacity(columnCount)
     for index in 0..<columnCount {
       if index < ranges.count {
-        let range = ranges[index]
-        let cellText = Array(content.text[range])
-        let cellSpans = content.spans.compactMap { span -> InlineSpan? in
-          let lower = max(span.range.lowerBound, range.lowerBound)
-          let upper = min(span.range.upperBound, range.upperBound)
-          guard lower < upper else { return nil }
-          return InlineSpan((lower - range.lowerBound)..<(upper - range.lowerBound), span.style)
-        }
-        let cellSources = content.inlineSources.compactMap { source -> InlineSourceAnnotation? in
-          guard source.range.lowerBound >= range.lowerBound,
-            source.range.upperBound <= range.upperBound
-          else { return nil }
-          return InlineSourceAnnotation(
-            (source.range.lowerBound - range.lowerBound)..<(source.range.upperBound
-              - range.lowerBound),
-            source: source.source)
-        }
-        cells.append(CellData(text: cellText, spans: cellSpans, inlineSources: cellSources))
+        cells.append(CellData(slice: content.slice(ranges[index])))
       } else {
         cells.append(CellData(text: []))
       }
@@ -1195,10 +1209,17 @@ public enum EditorTableOperations {
     return cells
   }
 
-  private static func buildRow(cells: [CellData], block: BlockStyle) -> LineContent {
+  private static func buildRow(
+    cells: [CellData],
+    block: BlockStyle,
+    preservingMetadataFrom source: LineContent? = nil
+  ) -> LineContent {
     var text: [UInt16] = []
     var spans: [InlineSpan] = []
+    var linkReferences: [LinkReferenceAnnotation] = []
+    var inlineDelimiters: [InlineDelimiterAnnotation] = []
     var inlineSources: [InlineSourceAnnotation] = []
+    var inlineLinkFormats: [InlineLinkFormatAnnotation] = []
     for (index, cell) in cells.enumerated() {
       if index > 0 {
         text.append(TableCellLayout.separator)
@@ -1208,12 +1229,37 @@ public enum EditorTableOperations {
       for span in cell.spans {
         spans.append(InlineSpan(span.range.shifted(by: base), span.style))
       }
-      for source in cell.inlineSources {
+      for reference in cell.linkReferences {
+        linkReferences.append(
+          LinkReferenceAnnotation(reference.range.shifted(by: base), reference.kind))
+      }
+      for delimiter in cell.inlineDelimiters {
+        inlineDelimiters.append(
+          InlineDelimiterAnnotation(delimiter.range.shifted(by: base), delimiter.kind))
+      }
+      for inlineSource in cell.inlineSources {
         inlineSources.append(
-          InlineSourceAnnotation(source.range.shifted(by: base), source: source.source))
+          InlineSourceAnnotation(inlineSource.range.shifted(by: base), source: inlineSource.source))
+      }
+      for linkFormat in cell.inlineLinkFormats {
+        inlineLinkFormats.append(
+          InlineLinkFormatAnnotation(
+            linkFormat.range.shifted(by: base), rawSuffix: linkFormat.rawSuffix))
       }
     }
-    return LineContent(text: text, spans: spans, block: block, inlineSources: inlineSources)
+    var result = LineContent(
+      text: text,
+      spans: spans,
+      block: block,
+      linkReferences: linkReferences,
+      inlineDelimiters: inlineDelimiters,
+      inlineSources: inlineSources,
+      inlineLinkFormats: inlineLinkFormats)
+    if let source {
+      result.hasLeadingBOM = source.hasLeadingBOM
+      result.originalLineEnding = source.originalLineEnding
+    }
+    return result
   }
 
   private static func cellStartOffset(in text: [UInt16], column: Int) -> Int {
