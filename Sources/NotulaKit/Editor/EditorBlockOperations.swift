@@ -93,6 +93,7 @@ public enum EditorBlockOperations {
     let paragraphs = model.document.paragraphs
     let canMoveUp = previousSiblingRange(before: range, in: paragraphs) != nil
     let canMoveDown = nextSiblingRange(after: range, in: paragraphs) != nil
+    let canDuplicate = !containsLeadingFrontmatter(range, in: paragraphs)
     let isSingleEmptyParagraph =
       range == 0...(paragraphs.count - 1)
       && paragraphs.count == 1
@@ -104,7 +105,7 @@ public enum EditorBlockOperations {
       targetRange: range,
       canMoveUp: canMoveUp,
       canMoveDown: canMoveDown,
-      canDuplicate: true,
+      canDuplicate: canDuplicate,
       canDelete: canDelete,
       isReadOnly: isReadOnly
     )
@@ -125,8 +126,8 @@ public enum EditorBlockOperations {
 
   public static func canDuplicate(in model: EditorModel, isReadOnly: Bool = false) -> Bool {
     guard !isReadOnly, model.marked == nil else { return false }
-    if case .success = resolveRange(in: model) { return true }
-    return false
+    guard case .success(let resolved) = resolveRange(in: model) else { return false }
+    return !containsLeadingFrontmatter(resolved.paragraphRange, in: model.document.paragraphs)
   }
 
   public static func canDelete(in model: EditorModel, isReadOnly: Bool = false) -> Bool {
@@ -213,6 +214,9 @@ public enum EditorBlockOperations {
     }
 
     let paragraphs = model.document.paragraphs
+    if containsLeadingFrontmatter(resolved.paragraphRange, in: paragraphs) {
+      return .rejected(.unsupportedContext)
+    }
     let source = Array(paragraphs[resolved.paragraphRange])
     let caretRelativeIndex = max(
       0, min(model.caret.paragraph - resolved.lowerBound, source.count - 1))
@@ -345,14 +349,37 @@ public enum EditorBlockOperations {
       secondItems[0] = ParagraphItem(id: secondItems[0].id, content: updatedSecond)
     }
 
-    let firstSlotAfterID =
-      firstRange.lowerBound > 0 ? paragraphs[firstRange.lowerBound - 1].id : nil
+    let beforeParagraph = firstRange.lowerBound > 0 ? paragraphs[firstRange.lowerBound - 1] : nil
+    let afterParagraph =
+      secondRange.upperBound + 1 < paragraphs.count ? paragraphs[secondRange.upperBound + 1] : nil
+    let needsBeforeSeparator =
+      beforeParagraph.map {
+        EditorBlockBoundary.needsBlockSeparator(between: $0.content, and: secondItems[0].content)
+      } ?? false
+    let needsAfterSeparator =
+      afterParagraph.map {
+        EditorBlockBoundary.needsBlockSeparator(
+          between: firstItems[firstItems.count - 1].content, and: $0.content)
+      } ?? false
+
+    var secondInsertItems = secondItems
+    if needsBeforeSeparator {
+      secondInsertItems.insert(
+        ParagraphItem(id: model.document.allocateID(), content: LineContent()), at: 0)
+    }
+    var firstInsertItems = firstItems
+    if needsAfterSeparator {
+      firstInsertItems.append(
+        ParagraphItem(id: model.document.allocateID(), content: LineContent()))
+    }
+
+    let firstSlotAfterID = beforeParagraph?.id
     let lastSeparatorID = paragraphs[secondRange.lowerBound - 1].id
     let operations: [Operation] = [
       .removeParagraphs(ids: secondParagraphs.map(\.id)),
       .removeParagraphs(ids: firstParagraphs.map(\.id)),
-      .insertParagraphs(afterID: firstSlotAfterID, items: secondItems),
-      .insertParagraphs(afterID: lastSeparatorID, items: firstItems),
+      .insertParagraphs(afterID: firstSlotAfterID, items: secondInsertItems),
+      .insertParagraphs(afterID: lastSeparatorID, items: firstInsertItems),
     ]
 
     let movedItems = moving == .first ? firstItems : secondItems
@@ -372,6 +399,22 @@ public enum EditorBlockOperations {
     let paragraphs = model.document.paragraphs
     let firstParagraphs = Array(paragraphs[firstRange])
     let secondParagraphs = Array(paragraphs[secondRange])
+    let beforeParagraph = firstRange.lowerBound > 0 ? paragraphs[firstRange.lowerBound - 1] : nil
+    let afterParagraph =
+      secondRange.upperBound + 1 < paragraphs.count ? paragraphs[secondRange.upperBound + 1] : nil
+    let needsBeforeSeparator =
+      beforeParagraph.map {
+        EditorBlockBoundary.needsBlockSeparator(
+          between: $0.content, and: secondParagraphs[0].content)
+      } ?? false
+    let needsMiddleSeparator = EditorBlockBoundary.needsBlockSeparator(
+      between: secondParagraphs[secondParagraphs.count - 1].content,
+      and: firstParagraphs[0].content)
+    let needsAfterSeparator =
+      afterParagraph.map {
+        EditorBlockBoundary.needsBlockSeparator(
+          between: firstParagraphs[firstParagraphs.count - 1].content, and: $0.content)
+      } ?? false
 
     switch moving {
     case .second:
@@ -388,9 +431,24 @@ public enum EditorBlockOperations {
         operations.append(.setContent(id: firstParagraphs[0].id, content: shiftedFirst))
       }
 
-      let insertAfterID =
-        firstRange.lowerBound > 0 ? paragraphs[firstRange.lowerBound - 1].id : nil
-      operations.append(.insertParagraphs(afterID: insertAfterID, items: movedItems))
+      var itemsToInsert = movedItems
+      if needsBeforeSeparator {
+        itemsToInsert.insert(
+          ParagraphItem(id: model.document.allocateID(), content: LineContent()), at: 0)
+      }
+      if needsMiddleSeparator {
+        itemsToInsert.append(
+          ParagraphItem(id: model.document.allocateID(), content: LineContent()))
+      }
+
+      let insertAfterID = beforeParagraph?.id
+      operations.append(.insertParagraphs(afterID: insertAfterID, items: itemsToInsert))
+      if needsAfterSeparator {
+        operations.append(
+          .insertParagraphs(
+            afterID: paragraphs[firstRange.upperBound].id,
+            items: [ParagraphItem(id: model.document.allocateID(), content: LineContent())]))
+      }
 
       let caretAfter = ModelPosition(id: movedItems[caretRelativeIndex].id, offset: caretOffset)
       return model.run(operations, origin: .command, caretAfter: caretAfter) != nil
@@ -410,8 +468,25 @@ public enum EditorBlockOperations {
         operations.append(.setContent(id: secondParagraphs[0].id, content: newFirst))
       }
 
+      if needsBeforeSeparator, let beforeParagraph {
+        operations.append(
+          .insertParagraphs(
+            afterID: beforeParagraph.id,
+            items: [ParagraphItem(id: model.document.allocateID(), content: LineContent())]))
+      }
+
+      var itemsToInsert = movedItems
+      if needsMiddleSeparator {
+        itemsToInsert.insert(
+          ParagraphItem(id: model.document.allocateID(), content: LineContent()), at: 0)
+      }
+      if needsAfterSeparator {
+        itemsToInsert.append(
+          ParagraphItem(id: model.document.allocateID(), content: LineContent()))
+      }
+
       let insertAfterID = paragraphs[secondRange.upperBound].id
-      operations.append(.insertParagraphs(afterID: insertAfterID, items: movedItems))
+      operations.append(.insertParagraphs(afterID: insertAfterID, items: itemsToInsert))
 
       let caretAfter = ModelPosition(id: movedItems[caretRelativeIndex].id, offset: caretOffset)
       return model.run(operations, origin: .command, caretAfter: caretAfter) != nil
@@ -428,16 +503,17 @@ public enum EditorBlockOperations {
     if isNonEmptyTopLevelParagraph(first), isNonEmptyTopLevelParagraph(last) {
       return true
     }
-    if first.block.quote > 0, last.block.quote > 0 {
-      return true
+    return EditorBlockBoundary.needsBlockSeparator(between: last, and: first)
+  }
+
+  private static func containsLeadingFrontmatter(
+    _ range: ClosedRange<Int>,
+    in paragraphs: [Paragraph]
+  ) -> Bool {
+    guard let frontmatter = EditorBlockBoundary.leadingFrontmatterRange(in: paragraphs) else {
+      return false
     }
-    if first.literalContext != .none, last.literalContext != .none {
-      return true
-    }
-    if first.block.kind.isTable, last.block.kind.isTable {
-      return true
-    }
-    return false
+    return range.overlaps(frontmatter)
   }
 
   private static func isNonEmptyTopLevelParagraph(_ content: LineContent) -> Bool {
@@ -487,7 +563,7 @@ public enum EditorBlockOperations {
   ) -> ParentContext {
     let firstBlock = paragraphs[range.lowerBound].content.block
     guard firstBlock.quote == 0, firstBlock.kind.isList, firstBlock.depth > 0 else {
-      return ParentContext(quote: firstBlock.quote, listParentIndex: nil)
+      return ParentContext(quote: 0, listParentIndex: nil)
     }
     let parentIndex = enclosingListParentIndex(for: range.lowerBound, in: paragraphs)
     return ParentContext(quote: 0, listParentIndex: parentIndex)
@@ -521,6 +597,9 @@ public enum EditorBlockOperations {
     in paragraphs: [Paragraph]
   ) -> ClosedRange<Int>? {
     guard range.lowerBound > 0 else { return nil }
+    if containsLeadingFrontmatter(range, in: paragraphs) {
+      return nil
+    }
     if range.lowerBound == range.upperBound,
       isTopLevelBlankSeparator(at: range.lowerBound, in: paragraphs)
         || isInsideLooseList(at: range.lowerBound, in: paragraphs)
@@ -565,6 +644,9 @@ public enum EditorBlockOperations {
     }
     guard cursor >= 0 else { return nil }
     let candidate = topLevelUnitRange(containing: cursor, in: paragraphs)
+    if containsLeadingFrontmatter(candidate, in: paragraphs) {
+      return nil
+    }
     return candidate.upperBound < range.lowerBound ? candidate : nil
   }
 
@@ -573,6 +655,9 @@ public enum EditorBlockOperations {
     in paragraphs: [Paragraph]
   ) -> ClosedRange<Int>? {
     guard range.upperBound + 1 < paragraphs.count else { return nil }
+    if containsLeadingFrontmatter(range, in: paragraphs) {
+      return nil
+    }
     if range.lowerBound == range.upperBound,
       isTopLevelBlankSeparator(at: range.lowerBound, in: paragraphs)
         || isInsideLooseList(at: range.lowerBound, in: paragraphs)
@@ -677,56 +762,14 @@ public enum EditorBlockOperations {
     containing index: Int,
     in paragraphs: [Paragraph]
   ) -> ClosedRange<Int>? {
-    var opener: (index: Int, content: LineContent)?
-    for current in 0..<paragraphs.count {
-      let content = paragraphs[current].content
-      if let active = opener, StructureRules.leavesContainer(content, openedBy: active.content) {
-        if active.index <= index && index <= current - 1 {
-          return active.index...(current - 1)
-        }
-        opener = nil
-      }
-      if case .fence = content.block.kind {
-        if let active = opener {
-          if active.index <= index && index <= current {
-            return active.index...current
-          }
-          opener = nil
-        } else {
-          opener = (current, content)
-        }
-      }
-    }
-    if let active = opener, active.index <= index {
-      return active.index...(paragraphs.count - 1)
-    }
-    return nil
+    EditorBlockBoundary.fenceRange(containing: index, in: paragraphs)
   }
 
   private static func tableRange(
     containing index: Int,
     in paragraphs: [Paragraph]
   ) -> ClosedRange<Int>? {
-    let block = paragraphs[index].content.block
-    guard block.kind.isTable else { return nil }
-    let quote = block.quote
-    var lower = index
-    while lower > 0 {
-      let prev = paragraphs[lower - 1].content.block
-      guard prev.kind.isTable, prev.quote == quote else { break }
-      if prev.kind == .tableHeader {
-        lower -= 1
-        break
-      }
-      lower -= 1
-    }
-    var upper = index
-    while upper + 1 < paragraphs.count {
-      let next = paragraphs[upper + 1].content.block
-      guard next.kind.isTable, next.quote == quote, next.kind != .tableHeader else { break }
-      upper += 1
-    }
-    return lower...upper
+    EditorBlockBoundary.tableRange(containing: index, in: paragraphs)
   }
 
   private static func protectedLiteralRange(

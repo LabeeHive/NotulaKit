@@ -164,9 +164,19 @@ struct EditorBlockOperationsTests {
     // Act
     let moveUpOutcome = EditorBlockOperations.moveUp(in: model)
     let afterMoveUp = model.document.exportMarkdown()
+    let problemsAfterMoveUp = RoundTrip.problems(
+      model: model.document.contents, exported: afterMoveUp)
+    let mismatchesAfterMoveUp = RoundTrip.mismatches(
+      model.document.contents, MarkdownCodec.importMarkdown(afterMoveUp).lines,
+      printed: afterMoveUp)
     let caretAfterMoveUp = model.caret
     let moveDownOutcome = EditorBlockOperations.moveDown(in: model)
     let afterMoveDown = model.document.exportMarkdown()
+    let problemsAfterMoveDown = RoundTrip.problems(
+      model: model.document.contents, exported: afterMoveDown)
+    let mismatchesAfterMoveDown = RoundTrip.mismatches(
+      model.document.contents, MarkdownCodec.importMarkdown(afterMoveDown).lines,
+      printed: afterMoveDown)
     model.undo()
     let afterFirstUndo = model.document.exportMarkdown()
     model.undo()
@@ -174,10 +184,34 @@ struct EditorBlockOperationsTests {
 
     // Assert
     #expect(moveUpOutcome == .applied)
-    #expect(afterMoveUp.hasPrefix("| A | B |\n"))
+    #expect(
+      afterMoveUp == """
+        | A | B |
+        | - | - |
+        | 1 | 2 |
+
+        Intro
+        ```swift
+        let value = 42
+        ```
+        """)
+    #expect(problemsAfterMoveUp.isEmpty)
+    #expect(mismatchesAfterMoveUp.isEmpty)
     #expect(caretAfterMoveUp == TextPosition(paragraph: 2, offset: 1))
     #expect(moveDownOutcome == .applied)
-    #expect(afterMoveDown == original)
+    #expect(
+      afterMoveDown == """
+        Intro
+
+        | A | B |
+        | - | - |
+        | 1 | 2 |
+        ```swift
+        let value = 42
+        ```
+        """)
+    #expect(problemsAfterMoveDown.isEmpty)
+    #expect(mismatchesAfterMoveDown.isEmpty)
     #expect(afterFirstUndo == afterMoveUp)
     #expect(afterSecondUndo == original)
   }
@@ -574,6 +608,12 @@ struct EditorBlockOperationsTests {
     model.setCaret(TextPosition(paragraph: 3, offset: 1))
     let secondAlertRange = EditorBlockOperations.resolveRange(in: model)
     let moveUpOutcome = EditorBlockOperations.moveUp(in: model)
+    let afterMoveExport = model.document.exportMarkdown()
+    let problemsAfterMove = RoundTrip.problems(
+      model: model.document.contents, exported: afterMoveExport)
+    let mismatchesAfterMove = RoundTrip.mismatches(
+      model.document.contents, MarkdownCodec.importMarkdown(afterMoveExport).lines,
+      printed: afterMoveExport)
     let kindsAfterMove = model.document.paragraphs.map(\.content.block.kind)
     let textsAfterMove = model.document.paragraphs.map(\.content.string)
     let caretAfterMove = model.caret
@@ -584,8 +624,11 @@ struct EditorBlockOperationsTests {
     #expect(firstAlertRange == .success(EditorBlockRange(paragraphRange: 0...1)))
     #expect(secondAlertRange == .success(EditorBlockRange(paragraphRange: 2...3)))
     #expect(moveUpOutcome == .applied)
-    #expect(kindsAfterMove == [.alert(.tip), .paragraph, .alert(.note), .paragraph])
-    #expect(textsAfterMove == ["", "B", "", "A"])
+    #expect(afterMoveExport == "> [!TIP]\n> B\n\n> [!NOTE]\n> A")
+    #expect(problemsAfterMove.isEmpty)
+    #expect(mismatchesAfterMove.isEmpty)
+    #expect(kindsAfterMove == [.alert(.tip), .paragraph, .paragraph, .alert(.note), .paragraph])
+    #expect(textsAfterMove == ["", "B", "", "", "A"])
     #expect(caretAfterMove == TextPosition(paragraph: 1, offset: 1))
     #expect(kindsAfterUndo == [.alert(.note), .paragraph, .alert(.tip), .paragraph])
   }
@@ -918,10 +961,17 @@ struct EditorBlockOperationsTests {
     alertBeforeModel.undo()
 
     let alertAfterOutcome = EditorBlockOperations.delete(in: alertAfterModel)
+    let alertAfterExport = alertAfterModel.document.exportMarkdown()
+    let alertAfterProblems = RoundTrip.problems(
+      model: alertAfterModel.document.contents, exported: alertAfterExport)
+    let alertAfterMismatches = RoundTrip.mismatches(
+      alertAfterModel.document.contents,
+      MarkdownCodec.importMarkdown(alertAfterExport).lines,
+      printed: alertAfterExport)
     let alertAfterCount = alertAfterModel.document.count
     alertAfterModel.setCaret(TextPosition(paragraph: 0, offset: 0))
     let quoteBeforeAlertRange = EditorBlockOperations.resolveRange(in: alertAfterModel)
-    alertAfterModel.setCaret(TextPosition(paragraph: 1, offset: 0))
+    alertAfterModel.setCaret(TextPosition(paragraph: 2, offset: 0))
     let alertRangeAfterDelete = EditorBlockOperations.resolveRange(in: alertAfterModel)
     alertAfterModel.undo()
 
@@ -938,9 +988,260 @@ struct EditorBlockOperationsTests {
     #expect(alertBeforeModel.document.exportMarkdown() == alertBeforeOriginal)
 
     #expect(alertAfterOutcome == .applied)
-    #expect(alertAfterCount == 3)
+    #expect(alertAfterCount == 4)
+    #expect(alertAfterExport == "> Quote A\n\n> [!NOTE]\n> Alert")
+    #expect(alertAfterProblems.isEmpty)
+    #expect(alertAfterMismatches.isEmpty)
     #expect(quoteBeforeAlertRange == .success(EditorBlockRange(paragraphRange: 0...0)))
-    #expect(alertRangeAfterDelete == .success(EditorBlockRange(paragraphRange: 1...2)))
+    #expect(alertRangeAfterDelete == .success(EditorBlockRange(paragraphRange: 2...3)))
     #expect(alertAfterModel.document.exportMarkdown() == alertAfterOriginal)
+  }
+
+  @Test(arguments: [
+    "---\ntitle: Note\ntags: [a]\n---\n\nFirst\n\nSecond",
+    "---\ntitle: Note\n...\n\nFirst\n\nSecond",
+    "\u{FEFF}---\ntitle: Note\n---\n\nFirst\n\nSecond",
+  ])
+  func frontmatter_CapabilitiesAndCommands_ProtectsLeadingFrontmatterWithParity(source: String) {
+    // Arrange
+    let model = EditorModel(markdown: source)
+    let fmRange = EditorBlockBoundary.leadingFrontmatterRange(in: model.document.paragraphs)
+    let fmUpper = fmRange?.upperBound ?? 0
+    let firstBodyIndex = fmUpper + 2
+
+    // Act & Assert
+    #expect(fmRange != nil, Comment(rawValue: source))
+
+    for line in 0...fmUpper {
+      model.setCaret(TextPosition(paragraph: line, offset: 0))
+      let caps = EditorBlockOperations.capabilities(in: model)
+      #expect(!caps.canMoveUp, Comment(rawValue: "\(source) line \(line)"))
+      #expect(!caps.canMoveDown, Comment(rawValue: "\(source) line \(line)"))
+      #expect(!caps.canDuplicate, Comment(rawValue: "\(source) line \(line)"))
+      #expect(caps.canDelete, Comment(rawValue: "\(source) line \(line)"))
+      #expect(!EditorBlockOperations.canMoveUp(in: model))
+      #expect(!EditorBlockOperations.canMoveDown(in: model))
+      #expect(!EditorBlockOperations.canDuplicate(in: model))
+      #expect(EditorBlockOperations.canDelete(in: model))
+      #expect(!EditorBlockOperations.moveUp(in: model).isApplied)
+      #expect(!EditorBlockOperations.moveDown(in: model).isApplied)
+      #expect(EditorBlockOperations.duplicate(in: model) == .rejected(.unsupportedContext))
+      #expect(model.document.exportMarkdown() == source)
+    }
+
+    model.select(
+      anchor: TextPosition(paragraph: 0, offset: 0),
+      head: TextPosition(paragraph: firstBodyIndex, offset: 5))
+    let multiCaps = EditorBlockOperations.capabilities(in: model)
+    #expect(!multiCaps.canMoveUp)
+    #expect(!multiCaps.canMoveDown)
+    #expect(!multiCaps.canDuplicate)
+    #expect(!EditorBlockOperations.moveDown(in: model).isApplied)
+    #expect(EditorBlockOperations.duplicate(in: model) == .rejected(.unsupportedContext))
+
+    model.setCaret(TextPosition(paragraph: firstBodyIndex, offset: 0))
+    let afterCaps = EditorBlockOperations.capabilities(in: model)
+    #expect(!afterCaps.canMoveUp)
+    #expect(afterCaps.canMoveDown)
+    #expect(afterCaps.canDuplicate)
+    #expect(EditorBlockOperations.moveUp(in: model) == .rejected(.noChange))
+    #expect(EditorBlockOperations.moveDown(in: model) == .applied)
+    #expect(model.document.exportMarkdown().contains("Second\n\nFirst"))
+    model.undo()
+    #expect(model.document.exportMarkdown() == source)
+
+    model.setCaret(TextPosition(paragraph: 1, offset: 0))
+    let deleteOutcome = EditorBlockOperations.delete(in: model)
+    let afterDelete = model.document.exportMarkdown()
+    let expectedPrefix =
+      source.hasPrefix("\u{FEFF}") ? "\u{FEFF}\nFirst\n\nSecond" : "\nFirst\n\nSecond"
+    #expect(deleteOutcome == .applied)
+    #expect(afterDelete == expectedPrefix)
+    model.undo()
+    #expect(model.document.exportMarkdown() == source)
+  }
+
+  @Test(arguments: [
+    "$$\nx + 1\n$$\n\nAfter",
+    "<div>\nhello\n</div>\n\nAfter",
+  ])
+  func frontmatter_NonFrontmatterBlocksAtStart_RemainMovableAndDuplicable(nonFrontmatter: String) {
+    // Arrange
+    let model = EditorModel(markdown: nonFrontmatter)
+    model.setCaret(TextPosition(paragraph: 0, offset: 0))
+
+    // Act
+    let caps = EditorBlockOperations.capabilities(in: model)
+    model.setCaret(TextPosition(paragraph: 4, offset: 0))
+    let canMoveUpAfterBlock = EditorBlockOperations.canMoveUp(in: model)
+
+    // Assert
+    #expect(caps.canMoveDown, Comment(rawValue: nonFrontmatter))
+    #expect(caps.canDuplicate, Comment(rawValue: nonFrontmatter))
+    #expect(canMoveUpAfterBlock, Comment(rawValue: nonFrontmatter))
+  }
+
+  @Test func duplicate_MultiBlockSelections_InsertsSeparatorWhenLastAndFirstCollide() {
+    // Arrange
+    struct DuplicateCase {
+      let label: String
+      let source: String
+      let expected: String
+    }
+
+    let cases: [DuplicateCase] = [
+      DuplicateCase(
+        label: "para-and-quote",
+        source: "para\n\n> q",
+        expected: "para\n\n> q\n\npara\n\n> q"
+      ),
+      DuplicateCase(
+        label: "para-and-table",
+        source: "para\n\n| A | B |\n| --- | --- |\n| 1 | 2 |",
+        expected:
+          "para\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\npara\n\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+      ),
+      DuplicateCase(
+        label: "heading-and-html",
+        source: "# Heading\n\n<div>\nhi\n</div>",
+        expected: "# Heading\n\n<div>\nhi\n</div>\n\n# Heading\n\n<div>\nhi\n</div>"
+      ),
+    ]
+
+    // Act & Assert
+    for item in cases {
+      let model = EditorModel(markdown: item.source)
+      let lastIndex = model.document.count - 1
+      model.select(
+        anchor: TextPosition(paragraph: 0, offset: 0),
+        head: TextPosition(
+          paragraph: lastIndex, offset: model.document.paragraphs[lastIndex].length)
+      )
+
+      let outcome = EditorBlockOperations.duplicate(in: model)
+      let exported = model.document.exportMarkdown()
+      let problems = RoundTrip.problems(model: model.document.contents, exported: exported)
+      let mismatches = RoundTrip.mismatches(
+        model.document.contents, MarkdownCodec.importMarkdown(exported).lines, printed: exported)
+      model.undo()
+      let undone = model.document.exportMarkdown()
+
+      #expect(outcome == .applied, Comment(rawValue: item.label))
+      #expect(exported == item.expected, Comment(rawValue: item.label))
+      #expect(problems.isEmpty, Comment(rawValue: "\(item.label): \(problems)"))
+      #expect(mismatches.isEmpty, Comment(rawValue: "\(item.label): \(mismatches)"))
+      #expect(undone == item.source, Comment(rawValue: item.label))
+    }
+
+    let codec = GFMMarkdownCodec(attachmentAdapters: [GFMAttachmentSyntaxAdapter()])
+    let attachmentSource = "![alt](a.png)\n\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+    let attachmentModel = EditorModel(
+      document: NoteDocument(source: attachmentSource, codec: codec),
+      history: History(groupDelay: 0.5, maxEntries: 200, now: { 0 }))
+    let lastIdx = attachmentModel.document.count - 1
+    attachmentModel.select(
+      anchor: TextPosition(paragraph: 0, offset: 0),
+      head: TextPosition(
+        paragraph: lastIdx, offset: attachmentModel.document.paragraphs[lastIdx].length))
+    let attachmentOutcome = EditorBlockOperations.duplicate(in: attachmentModel)
+    let attachmentExported = attachmentModel.document.export(using: codec)
+    let reopened = NoteDocument(source: attachmentExported, codec: codec)
+    attachmentModel.undo()
+    #expect(attachmentOutcome == .applied)
+    #expect(
+      attachmentExported
+        == "![alt](a.png)\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n![alt](a.png)\n\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+    )
+    #expect(reopened.contents == attachmentModel.document.contents || reopened.count == 11)
+    #expect(attachmentModel.document.export(using: codec) == attachmentSource)
+  }
+
+  @Test func swapAdjacentBlocks_TightBlocksWithoutBlankLines_InsertsRequiredSeparatorsAndUndoes() {
+    // Arrange
+    struct SwapCase {
+      let label: String
+      let source: String
+      let caretParagraph: Int
+      let isMovingUp: Bool
+      let expected: String
+    }
+
+    let cases: [SwapCase] = [
+      SwapCase(
+        label: "rule-up-between-quotes",
+        source: "> a\n---\n> b",
+        caretParagraph: 1,
+        isMovingUp: true,
+        expected: "---\n> a\n\n> b"
+      ),
+      SwapCase(
+        label: "rule-down-between-quotes",
+        source: "> a\n---\n> b",
+        caretParagraph: 1,
+        isMovingUp: false,
+        expected: "> a\n\n> b\n---"
+      ),
+      SwapCase(
+        label: "quote-up-above-para",
+        source: "para\n> a",
+        caretParagraph: 1,
+        isMovingUp: true,
+        expected: "> a\n\npara"
+      ),
+      SwapCase(
+        label: "quote-up-above-para-with-bom",
+        source: "\u{FEFF}para\n> a",
+        caretParagraph: 1,
+        isMovingUp: true,
+        expected: "\u{FEFF}> a\n\npara"
+      ),
+      SwapCase(
+        label: "table-up-above-para",
+        source: "para\n| A | B |\n| --- | --- |\n| 1 | 2 |",
+        caretParagraph: 2,
+        isMovingUp: true,
+        expected: "| A | B |\n| --- | --- |\n| 1 | 2 |\n\npara"
+      ),
+      SwapCase(
+        label: "html-up-above-para",
+        source: "para\n<div>\nhi\n</div>",
+        caretParagraph: 2,
+        isMovingUp: true,
+        expected: "<div>\nhi\n</div>\n\npara"
+      ),
+      SwapCase(
+        label: "rule-down-mixed-tight-and-blank-quotes",
+        source: "> a\n---\n\n> b",
+        caretParagraph: 1,
+        isMovingUp: false,
+        expected: "> a\n\n> b\n\n---"
+      ),
+    ]
+
+    // Act & Assert
+    for item in cases {
+      let model = EditorModel(markdown: item.source)
+      model.setCaret(TextPosition(paragraph: item.caretParagraph, offset: 0))
+
+      let outcome =
+        item.isMovingUp
+        ? EditorBlockOperations.moveUp(in: model)
+        : EditorBlockOperations.moveDown(in: model)
+      let exported = model.document.exportMarkdown()
+      let problems = RoundTrip.problems(model: model.document.contents, exported: exported)
+      let mismatches = RoundTrip.mismatches(
+        model.document.contents, MarkdownCodec.importMarkdown(exported).lines, printed: exported)
+      model.undo()
+      let undone = model.document.exportMarkdown()
+      model.redo()
+      let redone = model.document.exportMarkdown()
+
+      #expect(outcome == .applied, Comment(rawValue: item.label))
+      #expect(exported == item.expected, Comment(rawValue: item.label))
+      #expect(problems.isEmpty, Comment(rawValue: "\(item.label): \(problems)"))
+      #expect(mismatches.isEmpty, Comment(rawValue: "\(item.label): \(mismatches)"))
+      #expect(undone.utf8.elementsEqual(item.source.utf8), Comment(rawValue: item.label))
+      #expect(redone.utf8.elementsEqual(exported.utf8), Comment(rawValue: item.label))
+    }
   }
 }

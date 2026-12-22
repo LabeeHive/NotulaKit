@@ -426,4 +426,456 @@ struct EditorBoundaryPreservationTests {
     #expect(hasLeadingBOMOnFirst)
     #expect(afterUndo == source)
   }
+
+  @Test func blockConverter_ProtectedLiteralContexts_RejectsAllConversions() {
+    // Arrange
+    struct ProtectedFixture {
+      let label: String
+      let source: String
+      let caretParagraph: Int
+    }
+
+    let fixtures: [ProtectedFixture] = [
+      ProtectedFixture(
+        label: "frontmatter-open", source: "---\ntitle: Note\n---\n\nBody", caretParagraph: 0),
+      ProtectedFixture(
+        label: "frontmatter-body", source: "---\ntitle: Note\n---\n\nBody", caretParagraph: 1),
+      ProtectedFixture(
+        label: "frontmatter-close", source: "---\ntitle: Note\n---\n\nBody", caretParagraph: 2),
+      ProtectedFixture(label: "display-math", source: "$$\nx + 1\n$$", caretParagraph: 1),
+      ProtectedFixture(label: "html-block", source: "<div>\nhello\n</div>", caretParagraph: 1),
+      ProtectedFixture(label: "obsidian-comment", source: "%%\nhidden\n%%", caretParagraph: 1),
+    ]
+    let targets: [EditorBlockTarget] = [
+      .paragraph, .heading(level: 1), .bullet, .quote, .codeBlock(language: "swift"),
+      .table(columns: 2), .displayMath, .rule, .alert(.note),
+    ]
+
+    // Act & Assert
+    for fixture in fixtures {
+      let model = EditorModel(markdown: fixture.source)
+      model.setCaret(TextPosition(paragraph: fixture.caretParagraph, offset: 0))
+
+      let available = EditorBlockConverter.availableTargets(in: model)
+      #expect(available.isEmpty, Comment(rawValue: fixture.label))
+
+      for target in targets {
+        let outcome = EditorBlockConverter.convert(target, in: model)
+        #expect(
+          outcome == .rejected(.unsupportedContext),
+          Comment(rawValue: "\(fixture.label) -> \(target)"))
+        #expect(
+          model.document.exportMarkdown() == fixture.source,
+          Comment(rawValue: "\(fixture.label) mutated for \(target)"))
+        #expect(!model.history.canUndo, Comment(rawValue: fixture.label))
+      }
+    }
+  }
+
+  @Test
+  func convertAlertToParagraph_MixedBodyWithAttachmentTableRuleAndCode_PreservesBlocksAndUndoes() {
+    // Arrange
+    let codec = GFMMarkdownCodec(attachmentAdapters: [GFMAttachmentSyntaxAdapter()])
+    let source = """
+      > [!NOTE]
+      > ![img](a.png)
+      > | A | B |
+      > | --- | --- |
+      > | 1 | 2 |
+      > ---
+      > ```swift
+      > let x = 1
+      > ```
+      > > Nested
+      """
+    let document = NoteDocument(source: source, codec: codec)
+    let model = EditorModel(
+      document: document,
+      history: History(groupDelay: 0.5, maxEntries: 200, now: { 0 }))
+    model.setCaret(TextPosition(paragraph: 0, offset: 0))
+
+    // Act
+    let outcome = EditorBlockConverter.convert(.paragraph, in: model)
+    let blocksAfter = model.document.paragraphs.map(\.content.block)
+    let exported = model.document.export(using: codec)
+    let reopened = NoteDocument(source: exported, codec: codec)
+    model.undo()
+    let restored = model.document.export(using: codec)
+
+    // Assert
+    #expect(outcome == .applied)
+    #expect(blocksAfter.count == 9)
+    #expect(blocksAfter[0].kind.isAttachment)
+    #expect(blocksAfter[0].quote == 0)
+    #expect(blocksAfter[1].kind == .tableHeader)
+    #expect(blocksAfter[1].quote == 0)
+    #expect(blocksAfter[2].kind.isTable)
+    #expect(blocksAfter[3].kind == .tableRow)
+    #expect(blocksAfter[4].kind == .rule)
+    #expect(blocksAfter[4].quote == 0)
+    if case .fence = blocksAfter[5].kind {
+      #expect(blocksAfter[5].quote == 0)
+    } else {
+      Issue.record("Expected opening fence at index 5, got \(blocksAfter[5])")
+    }
+    #expect(blocksAfter[6].kind == .code)
+    #expect(blocksAfter[6].quote == 0)
+    if case .fence = blocksAfter[7].kind {
+      #expect(blocksAfter[7].quote == 0)
+    } else {
+      Issue.record("Expected closing fence at index 7, got \(blocksAfter[7])")
+    }
+    #expect(blocksAfter[8].kind == .paragraph)
+    #expect(blocksAfter[8].quote == 1)
+    #expect(reopened.export(using: codec) == exported)
+    #expect(restored == source)
+  }
+
+  @Test func convertToDisplayMath_BodyContainingDoubleDollar_RejectsUnsupportedContext() {
+    // Arrange
+    let inlineModel = EditorModel(markdown: "x + $$ + y")
+    inlineModel.setCaret(TextPosition(paragraph: 0, offset: 0))
+
+    let slashWithRemainingModel = EditorModel(markdown: "/math $$")
+    slashWithRemainingModel.setCaret(TextPosition(paragraph: 0, offset: 6))
+
+    let slashConsumingAllModel = EditorModel(markdown: "/math $$")
+    slashConsumingAllModel.setCaret(TextPosition(paragraph: 0, offset: 8))
+
+    // Act
+    let inlineOutcome = EditorBlockConverter.convert(.displayMath, in: inlineModel)
+    let slashRemainingOutcome = EditorBlockConverter.convert(
+      .displayMath, in: slashWithRemainingModel, consuming: 0..<6)
+    let slashConsumingAllOutcome = EditorBlockConverter.convert(
+      .displayMath, in: slashConsumingAllModel, consuming: 0..<8)
+
+    // Assert
+    #expect(inlineOutcome == .rejected(.unsupportedContext))
+    #expect(inlineModel.document.exportMarkdown() == "x + $$ + y")
+    #expect(slashRemainingOutcome == .rejected(.unsupportedContext))
+    #expect(slashWithRemainingModel.document.exportMarkdown() == "/math $$")
+    #expect(slashConsumingAllOutcome == .applied)
+    #expect(slashConsumingAllModel.document.exportMarkdown() == "$$\n\n$$")
+  }
+
+  @Test
+  func convertToQuoteAndAlert_FollowedByNonEmptyTopLevelParagraph_InsertsSeparatorAndRoundTrips() {
+    // Arrange
+    let quoteSource = "## Heading\nFollowing paragraph"
+    let quoteModel = EditorModel(markdown: quoteSource)
+    quoteModel.setCaret(TextPosition(paragraph: 0, offset: 0))
+
+    let alertSource = "## Heading\nFollowing paragraph"
+    let alertModel = EditorModel(markdown: alertSource)
+    alertModel.setCaret(TextPosition(paragraph: 0, offset: 0))
+
+    let setAlertSource = "Plain\nFollowing paragraph"
+    let setAlertModel = EditorModel(markdown: setAlertSource)
+    setAlertModel.setCaret(TextPosition(paragraph: 0, offset: 0))
+
+    // Act
+    let quoteOutcome = EditorBlockConverter.convert(.quote, in: quoteModel)
+    let quoteExport = quoteModel.document.exportMarkdown()
+    let quoteProblems = RoundTrip.problems(
+      model: quoteModel.document.contents, exported: quoteExport)
+    let quoteMismatches = RoundTrip.mismatches(
+      quoteModel.document.contents, MarkdownCodec.importMarkdown(quoteExport).lines,
+      printed: quoteExport)
+    quoteModel.undo()
+
+    let alertOutcome = EditorBlockConverter.convert(.alert(.note), in: alertModel)
+    let alertExport = alertModel.document.exportMarkdown()
+    let alertProblems = RoundTrip.problems(
+      model: alertModel.document.contents, exported: alertExport)
+    let alertMismatches = RoundTrip.mismatches(
+      alertModel.document.contents, MarkdownCodec.importMarkdown(alertExport).lines,
+      printed: alertExport)
+    alertModel.undo()
+
+    let setAlertOutcome = EditorAlertOperations.setAlertKind(.note, in: setAlertModel)
+    let setAlertExport = setAlertModel.document.exportMarkdown()
+    let setAlertProblems = RoundTrip.problems(
+      model: setAlertModel.document.contents, exported: setAlertExport)
+    let setAlertMismatches = RoundTrip.mismatches(
+      setAlertModel.document.contents, MarkdownCodec.importMarkdown(setAlertExport).lines,
+      printed: setAlertExport)
+    setAlertModel.undo()
+
+    // Assert
+    #expect(quoteOutcome == .applied)
+    #expect(quoteExport == "> Heading\n\nFollowing paragraph")
+    #expect(quoteProblems.isEmpty)
+    #expect(quoteMismatches.isEmpty)
+    #expect(quoteModel.document.exportMarkdown() == quoteSource)
+
+    #expect(alertOutcome == .applied)
+    #expect(alertExport == "> [!NOTE]\n> Heading\n\nFollowing paragraph")
+    #expect(alertProblems.isEmpty)
+    #expect(alertMismatches.isEmpty)
+    #expect(alertModel.document.exportMarkdown() == alertSource)
+
+    #expect(setAlertOutcome == .applied)
+    #expect(setAlertExport == "> [!NOTE]\n> Plain\n\nFollowing paragraph")
+    #expect(setAlertProblems.isEmpty)
+    #expect(setAlertMismatches.isEmpty)
+    #expect(setAlertModel.document.exportMarkdown() == setAlertSource)
+  }
+
+  @Test func convertToTable_AdjacentToParagraphOrTable_InsertsSeparatorsAndRoundTrips() {
+    // Arrange
+    struct TableConvertCase {
+      let label: String
+      let source: String
+      let caretParagraph: Int
+    }
+
+    let cases: [TableConvertCase] = [
+      TableConvertCase(
+        label: "followed-by-paragraph", source: "Header\nFollowing", caretParagraph: 0),
+      TableConvertCase(
+        label: "preceded-by-table",
+        source: "| A | B |\n| --- | --- |\n| 1 | 2 |\n# Header",
+        caretParagraph: 3),
+      TableConvertCase(
+        label: "inside-quote-followed-by-paragraph",
+        source: "> Header\n> Following",
+        caretParagraph: 0),
+    ]
+
+    // Act & Assert
+    for item in cases {
+      let model = EditorModel(markdown: item.source)
+      model.setCaret(TextPosition(paragraph: item.caretParagraph, offset: 0))
+
+      let outcome = EditorBlockConverter.convert(.table(columns: 2), in: model)
+      let exported = model.document.exportMarkdown()
+      let problems = RoundTrip.problems(model: model.document.contents, exported: exported)
+      let mismatches = RoundTrip.mismatches(
+        model.document.contents, MarkdownCodec.importMarkdown(exported).lines, printed: exported)
+      model.undo()
+      let restored = model.document.exportMarkdown()
+
+      #expect(outcome == .applied, Comment(rawValue: item.label))
+      #expect(problems.isEmpty, Comment(rawValue: "\(item.label): \(problems)"))
+      #expect(mismatches.isEmpty, Comment(rawValue: "\(item.label): \(mismatches)"))
+      #expect(restored == item.source, Comment(rawValue: item.label))
+    }
+  }
+
+  @Test func convertToParagraph_UnquotingMiddleLineAndQuotedCode_InsertsSeparatorAndRoundTrips() {
+    // Arrange
+    struct UnquoteCase {
+      let label: String
+      let source: String
+      let caretParagraph: Int
+      let expected: String
+    }
+
+    let cases: [UnquoteCase] = [
+      UnquoteCase(
+        label: "middle-quote-line",
+        source: "> a\n> b\n> c",
+        caretParagraph: 1,
+        expected: "> a\n\nb\n> c"),
+      UnquoteCase(
+        label: "quoted-code-block",
+        source: "> a\n> ```swift\n> let x = 1\n> ```\n> c",
+        caretParagraph: 2,
+        expected: "> a\n\nlet x = 1\n> c"),
+      UnquoteCase(
+        label: "heading-after-table",
+        source: "| A | B |\n| --- | --- |\n| 1 | 2 |\n## Heading",
+        caretParagraph: 3,
+        expected: "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nHeading"
+      ),
+    ]
+
+    // Act & Assert
+    for item in cases {
+      let model = EditorModel(markdown: item.source)
+      model.setCaret(TextPosition(paragraph: item.caretParagraph, offset: 0))
+
+      let outcome = EditorBlockConverter.convert(.paragraph, in: model)
+      let exported = model.document.exportMarkdown()
+      let problems = RoundTrip.problems(model: model.document.contents, exported: exported)
+      let mismatches = RoundTrip.mismatches(
+        model.document.contents, MarkdownCodec.importMarkdown(exported).lines, printed: exported)
+      model.undo()
+      let restored = model.document.exportMarkdown()
+
+      #expect(outcome == .applied, Comment(rawValue: item.label))
+      #expect(exported == item.expected, Comment(rawValue: item.label))
+      #expect(problems.isEmpty, Comment(rawValue: "\(item.label): \(problems)"))
+      #expect(mismatches.isEmpty, Comment(rawValue: "\(item.label): \(mismatches)"))
+      #expect(restored == item.source, Comment(rawValue: item.label))
+    }
+  }
+
+  @Test func setAlertKind_PartialTableFenceLiteralsAndQuoteSubsets_EnforcesBoundariesAndRoundTrips()
+  {
+    // Arrange
+    struct RejectedAlertCase {
+      let label: String
+      let source: String
+      let setup: (EditorModel) -> Void
+    }
+
+    struct AppliedAlertCase {
+      let label: String
+      let source: String
+      let setup: (EditorModel) -> Void
+      let expected: String
+    }
+
+    let rejectedCases: [RejectedAlertCase] = [
+      RejectedAlertCase(
+        label: "partial-table-caret",
+        source: "| A | B |\n| --- | --- |\n| 1 | 2 |",
+        setup: { $0.setCaret(TextPosition(paragraph: 1, offset: 0)) }
+      ),
+      RejectedAlertCase(
+        label: "partial-table-selection",
+        source: "| A | B |\n| --- | --- |\n| 1 | 2 |",
+        setup: {
+          $0.select(
+            anchor: TextPosition(paragraph: 0, offset: 0),
+            head: TextPosition(paragraph: 1, offset: 0))
+        }
+      ),
+      RejectedAlertCase(
+        label: "partial-fence-caret",
+        source: "```swift\nlet x = 1\n```",
+        setup: { $0.setCaret(TextPosition(paragraph: 1, offset: 0)) }
+      ),
+      RejectedAlertCase(
+        label: "partial-fence-selection",
+        source: "```swift\nlet x = 1\n```",
+        setup: {
+          $0.select(
+            anchor: TextPosition(paragraph: 0, offset: 0),
+            head: TextPosition(paragraph: 1, offset: 3))
+        }
+      ),
+      RejectedAlertCase(
+        label: "frontmatter-caret",
+        source: "---\ntitle: Note\n---\n\nBody",
+        setup: { $0.setCaret(TextPosition(paragraph: 1, offset: 0)) }
+      ),
+      RejectedAlertCase(
+        label: "frontmatter-full-selection",
+        source: "---\ntitle: Note\n---\n\nBody",
+        setup: {
+          $0.select(
+            anchor: TextPosition(paragraph: 0, offset: 0),
+            head: TextPosition(paragraph: 2, offset: 3))
+        }
+      ),
+      RejectedAlertCase(
+        label: "display-math-caret",
+        source: "$$\nx + 1\n$$",
+        setup: { $0.setCaret(TextPosition(paragraph: 1, offset: 0)) }
+      ),
+      RejectedAlertCase(
+        label: "html-block-caret",
+        source: "<div>\nhi\n</div>",
+        setup: { $0.setCaret(TextPosition(paragraph: 1, offset: 0)) }
+      ),
+      RejectedAlertCase(
+        label: "obsidian-comment-caret",
+        source: "%%\nhidden\n%%",
+        setup: { $0.setCaret(TextPosition(paragraph: 1, offset: 0)) }
+      ),
+      RejectedAlertCase(
+        label: "selection-spanning-alert",
+        source: "Before\n\n> [!NOTE]\n> Body\n\nAfter",
+        setup: {
+          $0.select(
+            anchor: TextPosition(paragraph: 0, offset: 0),
+            head: TextPosition(paragraph: 5, offset: 5))
+        }
+      ),
+    ]
+
+    // Act & Assert
+    for item in rejectedCases {
+      let model = EditorModel(markdown: item.source)
+      item.setup(model)
+      let outcome = EditorAlertOperations.setAlertKind(.note, in: model)
+      #expect(outcome == .rejected(.unsupportedContext), Comment(rawValue: item.label))
+      #expect(model.document.exportMarkdown() == item.source, Comment(rawValue: item.label))
+    }
+
+    let appliedCases: [AppliedAlertCase] = [
+      AppliedAlertCase(
+        label: "full-table-selection",
+        source: "| A | B |\n| --- | --- |\n| 1 | 2 |",
+        setup: {
+          $0.select(
+            anchor: TextPosition(paragraph: 0, offset: 0),
+            head: TextPosition(paragraph: 2, offset: $0.document.paragraphs[2].length))
+        },
+        expected: "> [!NOTE]\n> | A | B |\n> | --- | --- |\n> | 1 | 2 |"
+      ),
+      AppliedAlertCase(
+        label: "full-fence-selection",
+        source: "```swift\nlet x = 1\n```",
+        setup: {
+          $0.select(
+            anchor: TextPosition(paragraph: 0, offset: 0),
+            head: TextPosition(paragraph: 2, offset: $0.document.paragraphs[2].length))
+        },
+        expected: "> [!NOTE]\n> ```swift\n> let x = 1\n> ```"
+      ),
+      AppliedAlertCase(
+        label: "quote-subset-middle-caret",
+        source: "> first\n> second\n> third",
+        setup: { $0.setCaret(TextPosition(paragraph: 1, offset: 0)) },
+        expected: "> first\n\n> [!NOTE]\n> second\n\n> third"
+      ),
+      AppliedAlertCase(
+        label: "quote-subset-last-caret",
+        source: "> first\n> second\n> third",
+        setup: { $0.setCaret(TextPosition(paragraph: 2, offset: 0)) },
+        expected: "> first\n> second\n\n> [!NOTE]\n> third"
+      ),
+      AppliedAlertCase(
+        label: "quote-subset-first-explicit-selection",
+        source: "> first\n> second\n> third",
+        setup: {
+          $0.select(
+            anchor: TextPosition(paragraph: 0, offset: 0),
+            head: TextPosition(paragraph: 0, offset: 5))
+        },
+        expected: "> [!NOTE]\n> first\n\n> second\n> third"
+      ),
+      AppliedAlertCase(
+        label: "quote-subset-first-two-selection",
+        source: "> first\n> second\n> third",
+        setup: {
+          $0.select(
+            anchor: TextPosition(paragraph: 0, offset: 0),
+            head: TextPosition(paragraph: 1, offset: 6))
+        },
+        expected: "> [!NOTE]\n> first\n> second\n\n> third"
+      ),
+    ]
+
+    for item in appliedCases {
+      let model = EditorModel(markdown: item.source)
+      item.setup(model)
+      let outcome = EditorAlertOperations.setAlertKind(.note, in: model)
+      let exported = model.document.exportMarkdown()
+      let problems = RoundTrip.problems(model: model.document.contents, exported: exported)
+      let mismatches = RoundTrip.mismatches(
+        model.document.contents, MarkdownCodec.importMarkdown(exported).lines, printed: exported)
+      model.undo()
+      let restored = model.document.exportMarkdown()
+
+      #expect(outcome == .applied, Comment(rawValue: item.label))
+      #expect(exported == item.expected, Comment(rawValue: item.label))
+      #expect(problems.isEmpty, Comment(rawValue: "\(item.label): \(problems)"))
+      #expect(mismatches.isEmpty, Comment(rawValue: "\(item.label): \(mismatches)"))
+      #expect(restored == item.source, Comment(rawValue: item.label))
+    }
+  }
 }

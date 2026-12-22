@@ -367,6 +367,90 @@ struct EditorBlockBoundaryMatrixTests {
     }
   }
 
+  @Test func delete_AllNonQuoteBlockTypesBetweenQuoteAndAlert_InsertsSeparatorAndUndoes() throws {
+    // Arrange
+    let fixtures = BlockFixture.allCases.filter { !$0.isQuoteBased }
+
+    // Act & Assert
+    for fixture in fixtures {
+      let hasAttachment = fixture.isAttachment
+      let blockText = fixture.markdown(tag: "Alpha")
+      let model: EditorModel
+      let expectedUndoContents: [LineContent]
+      if fixture == .paragraph {
+        let contents = [
+          LineContent("Quote A", block: BlockStyle(quote: 1)),
+          LineContent("Paragraph Alpha line"),
+          LineContent(block: BlockStyle(kind: .alert(.note), quote: 1)),
+          LineContent("Alert body", block: BlockStyle(quote: 1)),
+        ]
+        model = EditorModel(
+          document: NoteDocument(contents: contents),
+          history: History(groupDelay: 0.5, maxEntries: 200, now: { 0 }))
+        expectedUndoContents = contents
+      } else {
+        let tightBlockText = fixture == .htmlBlock ? "<pre>\nHTML Alpha\n</pre>" : blockText
+        let tightSource = "> Quote A\n" + tightBlockText + "\n> [!NOTE]\n> Alert body"
+        model = makeModel(markdown: tightSource, hasAttachment: hasAttachment)
+        expectedUndoContents = model.document.contents
+      }
+      model.setCaret(TextPosition(paragraph: 1, offset: 0))
+
+      let outcome = EditorBlockOperations.delete(in: model)
+      let afterDelete = exportMarkdown(from: model, hasAttachment: hasAttachment)
+      let problems = roundTripProblems(
+        in: model, exported: afterDelete, hasAttachment: hasAttachment)
+      let quoteRange = try resolveBlockRange(at: 0, in: model)
+      let alertRange = try resolveBlockRange(at: 2, in: model)
+      model.undo()
+      let undoContents = model.document.contents
+
+      let label = fixture.rawValue
+      #expect(outcome == .applied, Comment(rawValue: label))
+      #expect(afterDelete == "> Quote A\n\n> [!NOTE]\n> Alert body", Comment(rawValue: label))
+      #expect(quoteRange == 0...0, Comment(rawValue: label))
+      #expect(alertRange == 2...3, Comment(rawValue: label))
+      #expect(problems.isEmpty, Comment(rawValue: "\(label): \(problems)"))
+      #expect(undoContents == expectedUndoContents, Comment(rawValue: label))
+    }
+  }
+
+  @Test func duplicate_MultiBlockSelectionsAcrossCollidingPairs_RoundTripsAndUndoes() {
+    // Arrange
+    let fixtures: [BlockFixture] = [
+      .paragraph, .heading, .blockquote, .githubAlert, .table, .attachment, .htmlBlock, .mathBlock,
+    ]
+
+    // Act & Assert
+    for first in fixtures {
+      for second in fixtures {
+        let source = first.markdown(tag: "Alpha") + "\n\n" + second.markdown(tag: "Beta")
+        let hasAttachment = first.isAttachment || second.isAttachment
+        let model = makeModel(markdown: source, hasAttachment: hasAttachment)
+        let lastIndex = model.document.count - 1
+        model.select(
+          anchor: TextPosition(paragraph: 0, offset: 0),
+          head: TextPosition(
+            paragraph: lastIndex, offset: model.document.paragraphs[lastIndex].length))
+
+        let outcome = EditorBlockOperations.duplicate(in: model)
+        let afterDuplicate = exportMarkdown(from: model, hasAttachment: hasAttachment)
+        let problems = roundTripProblems(
+          in: model, exported: afterDuplicate, hasAttachment: hasAttachment)
+        model.undo()
+        let afterUndo = exportMarkdown(from: model, hasAttachment: hasAttachment)
+        model.redo()
+        let afterRedo = exportMarkdown(from: model, hasAttachment: hasAttachment)
+
+        let label = "\(first.rawValue)+\(second.rawValue)"
+        #expect(outcome == .applied, Comment(rawValue: label))
+        #expect(problems.isEmpty, Comment(rawValue: "\(label): \(problems)"))
+        #expect(afterUndo.utf8.elementsEqual(source.utf8), Comment(rawValue: label))
+        #expect(afterRedo.utf8.elementsEqual(afterDuplicate.utf8), Comment(rawValue: label))
+      }
+    }
+  }
+
   // MARK: - Private methods
 
   private func makeModel(markdown: String, hasAttachment: Bool) -> EditorModel {
