@@ -13,8 +13,16 @@ public enum StructureRules {
       for index in first...paragraph.position {
         let line = paragraphs[index].content
         if let start = opener, leavesContainer(line, openedBy: start) { opener = nil }
-        if index == paragraph.position { return opener != nil }
-        if case .fence = line.block.kind { opener = opener == nil ? line : nil }
+        if index == paragraph.position {
+          return opener.map { $0.block.quote == line.block.quote } ?? false
+        }
+        if case .fence = line.block.kind {
+          if let start = opener {
+            if line.block.quote == start.block.quote { opener = nil }
+          } else {
+            opener = line
+          }
+        }
       }
       return false
     default:
@@ -30,6 +38,7 @@ public enum StructureRules {
     var tableColumns = 0
     var isExpectingDelimiter = false
     var activeListDepth: Int?
+    var activeListColumns: [Int] = []
     var listQuote = 0
     let paragraphs = document.paragraphs
     for (index, paragraph) in paragraphs.enumerated() {
@@ -40,11 +49,17 @@ public enum StructureRules {
       switch block.kind {
       case .fence(let marker):
         indentedCodeQuote = nil
-        if opener != nil {
-          opener = nil
-          if !content.isEmpty {
-            spill = LineContent(text: content.text, block: BlockStyle(quote: block.quote))
-            content = LineContent(block: block)
+        if let start = opener {
+          if block.quote == start.block.quote {
+            opener = nil
+            if !content.isEmpty {
+              spill = spilled(from: content, block: BlockStyle(quote: block.quote))
+              content = rewritten(from: content, block: block)
+            }
+          } else {
+            content = rewritten(
+              from: content, text: content.text,
+              block: BlockStyle(kind: .code, quote: start.block.quote))
           }
         } else {
           let next = index + 1 < paragraphs.count ? paragraphs[index + 1].content.block.kind : nil
@@ -52,58 +67,66 @@ public enum StructureRules {
           case .none, .code, .fence:
             opener = content
           default:
-            content = LineContent(
-              text: Array(marker.utf16) + content.text, block: BlockStyle(quote: block.quote))
+            content = rewritten(
+              from: content, text: Array(marker.utf16) + content.text,
+              block: BlockStyle(quote: block.quote))
           }
         }
       case .code:
-        if opener == nil {
+        if let start = opener {
+          indentedCodeQuote = nil
+          if block.quote > start.block.quote {
+            content = rewritten(
+              from: content, text: content.text,
+              block: BlockStyle(kind: .code, quote: start.block.quote))
+          }
+        } else {
           if isBlankCode(content.text) {
             let isInteriorBlank =
               indentedCodeQuote == block.quote
               && hasFollowingNonBlankIndentedCode(in: paragraphs, after: index, quote: block.quote)
             if !isInteriorBlank {
-              content = LineContent(text: content.text, block: BlockStyle(quote: block.quote))
+              content = rewritten(
+                from: content, text: content.text, block: BlockStyle(quote: block.quote))
               indentedCodeQuote = nil
             }
           } else {
             indentedCodeQuote = block.quote
           }
-        } else {
-          indentedCodeQuote = nil
         }
       case .rule:
         indentedCodeQuote = nil
-        if opener != nil {
-          content = LineContent(block: BlockStyle(kind: .code, quote: block.quote))
+        if let start = opener {
+          content = rewritten(
+            from: content, block: BlockStyle(kind: .code, quote: start.block.quote))
         } else if !content.isEmpty {
-          spill = LineContent(
-            text: content.text, spans: content.spans, block: BlockStyle(quote: block.quote))
-          content = LineContent(block: block)
+          spill = spilled(from: content, block: BlockStyle(quote: block.quote))
+          content = rewritten(from: content, block: block)
         }
       case .alert:
         indentedCodeQuote = nil
-        if opener != nil {
-          content = LineContent(block: BlockStyle(kind: .code, quote: block.quote))
+        if let start = opener {
+          content = rewritten(
+            from: content, block: BlockStyle(kind: .code, quote: start.block.quote))
         } else if !content.isEmpty, content.original == nil {
-          spill = LineContent(
-            text: content.text, spans: content.spans, block: BlockStyle(quote: block.quote))
-          content = LineContent(block: block)
+          spill = spilled(from: content, block: BlockStyle(quote: block.quote))
+          content = rewritten(from: content, block: block)
         }
       case .attachment:
         indentedCodeQuote = nil
-        if opener != nil {
-          content = LineContent(block: BlockStyle(kind: .code, quote: block.quote))
+        if let start = opener {
+          content = rewritten(
+            from: content, block: BlockStyle(kind: .code, quote: start.block.quote))
         } else if !content.isEmpty {
-          spill = LineContent(
-            text: content.text, spans: content.spans, block: BlockStyle(quote: block.quote))
-          content = LineContent(block: block)
+          spill = spilled(from: content, block: BlockStyle(quote: block.quote))
+          content = rewritten(from: content, block: block)
         }
       default:
         indentedCodeQuote = nil
-        if opener != nil {
-          content = LineContent(
-            text: content.text, block: BlockStyle(kind: .code, quote: block.quote))
+        if let start = opener {
+          content = rewritten(
+            from: content, text: content.text,
+            block: BlockStyle(kind: .code, quote: start.block.quote))
         }
       }
       if opener == nil {
@@ -128,11 +151,11 @@ public enum StructureRules {
               while fixed.count < tableColumns { fixed.append(.none) }
               targetBlock = BlockStyle(
                 kind: .tableDelimiter(alignments: fixed), quote: block.quote)
-              content = LineContent(text: content.text, block: targetBlock)
+              content = rewritten(from: content, text: content.text, block: targetBlock)
             }
             if !content.isEmpty {
-              spill = LineContent(text: content.text, block: BlockStyle(quote: block.quote))
-              content = LineContent(block: targetBlock)
+              spill = spilled(from: content, block: BlockStyle(quote: block.quote))
+              content = rewritten(from: content, block: targetBlock)
             }
           } else {
             content = document.demoteTableLine(content)
@@ -155,16 +178,23 @@ public enum StructureRules {
         let currentBlock = content.block
         if currentBlock.quote != listQuote {
           activeListDepth = nil
+          activeListColumns.removeAll()
           listQuote = currentBlock.quote
         }
         switch currentBlock.kind {
         case .bullet, .ordered:
+          while activeListColumns.count > currentBlock.depth { activeListColumns.removeLast() }
+          while activeListColumns.count < currentBlock.depth { activeListColumns.append(0) }
+          activeListColumns.append(content.preservation.contentColumn)
           activeListDepth = currentBlock.depth
         case .paragraph:
           if currentBlock.isListContinuation {
             let hasContent = !isBlankCode(content.text)
             if hasContent, let maxDepth = activeListDepth, currentBlock.depth <= maxDepth {
               activeListDepth = currentBlock.depth
+              if activeListColumns.count > currentBlock.depth + 1 {
+                activeListColumns.removeSubrange((currentBlock.depth + 1)...)
+              }
             } else {
               content = content.withBlock(
                 BlockStyle(
@@ -172,13 +202,27 @@ public enum StructureRules {
                   hardBreak: currentBlock.hardBreak, isListContinuation: false))
               if hasContent {
                 activeListDepth = nil
+                activeListColumns.removeAll()
               }
             }
           } else if !isBlankCode(content.text), content.isBreakingListContext {
             activeListDepth = nil
+            activeListColumns.removeAll()
           }
-        case .heading, .rule, .tableHeader, .tableDelimiter, .tableRow, .alert, .attachment, .code:
+        case .code:
+          let leading = content.preservation.leadingSpaces
+          if leading == 4 {
+            activeListDepth = nil
+            activeListColumns.removeAll()
+          } else if leading > 4 {
+            while let last = activeListColumns.last, last > 0, last > leading - 4 {
+              activeListColumns.removeLast()
+            }
+            activeListDepth = activeListColumns.isEmpty ? nil : activeListColumns.count - 1
+          }
+        case .heading, .rule, .tableHeader, .tableDelimiter, .tableRow, .alert, .attachment:
           activeListDepth = nil
+          activeListColumns.removeAll()
         case .fence:
           break
         }
@@ -204,7 +248,10 @@ public enum StructureRules {
     default:
       printed = formatTableRow(content)
     }
-    return LineContent(text: printed, block: BlockStyle(quote: content.block.quote))
+    var result = LineContent(text: printed, block: BlockStyle(quote: content.block.quote))
+    result.hasLeadingBOM = content.hasLeadingBOM
+    result.originalLineEnding = content.originalLineEnding
+    return result
   }
 
   static func leavesContainer(_ line: LineContent, openedBy opener: LineContent) -> Bool {
@@ -213,6 +260,28 @@ public enum StructureRules {
     let listColumn = opener.original != nil ? opener.preservation.contentColumn : 0
     guard listColumn > 0, let original = line.original else { return false }
     return closesListFence(Array(original.utf16), quote: quote, listColumn: listColumn)
+  }
+
+  private static func rewritten(
+    from source: LineContent,
+    text: [UInt16] = [],
+    block: BlockStyle
+  ) -> LineContent {
+    var result = LineContent(text: text, block: block)
+    result.hasLeadingBOM = source.hasLeadingBOM
+    result.originalLineEnding = source.originalLineEnding
+    return result
+  }
+
+  private static func spilled(
+    from source: LineContent,
+    block: BlockStyle
+  ) -> LineContent {
+    var result = source.withPreservedLineMetadata(
+      text: source.text, spans: source.spans, block: block)
+    result.hasLeadingBOM = false
+    result.literalContext = .none
+    return result
   }
 
   private static func formatTableDelimiter(_ alignments: [TableAlignment]) -> [UInt16] {

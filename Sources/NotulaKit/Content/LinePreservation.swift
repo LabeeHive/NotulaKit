@@ -464,18 +464,36 @@ package struct LinePreservation: Equatable, Sendable {
             0..<(format.range.upperBound - offset), rawSuffix: format.rawSuffix))
       }
     }
+    let headLiteralContext: LiteralContext
+    let tailLiteralContext: LiteralContext
+    switch literalContext {
+    case .none:
+      headLiteralContext = .none
+      tailLiteralContext = .none
+    case .continuing:
+      headLiteralContext = .continuing
+      tailLiteralContext = .continuing
+    case .final:
+      if tailText.isEmpty {
+        headLiteralContext = .final
+        tailLiteralContext = .none
+      } else {
+        headLiteralContext = .continuing
+        tailLiteralContext = .final
+      }
+    }
     let head = LinePreservation(
       linkReferences: leftRefs, inlineDelimiters: leftDelimiters,
       inlineSources: leftSources, inlineLinkFormats: leftLinkFormats,
       spans: headSpans, text: headText, block: headBlock,
       hasLeadingBOM: hasLeadingBOM,
-      literalContext: isAutomaticFormattingDisabled ? .continuing : .none)
+      literalContext: headLiteralContext)
     let tail = LinePreservation(
       linkReferences: rightRefs, inlineDelimiters: rightDelimiters,
       inlineSources: rightSources, inlineLinkFormats: rightLinkFormats,
       spans: tailSpans, text: tailText, block: tailBlock,
       lineEnding: lineEnding,
-      literalContext: literalContext)
+      literalContext: tailLiteralContext)
     return (head, tail)
   }
 
@@ -484,7 +502,7 @@ package struct LinePreservation: Equatable, Sendable {
   ) {
     original = nil
     lineEnding = other.lineEnding
-    if literalContext == .continuing { literalContext = other.literalContext }
+    if literalContext != .none { literalContext = other.literalContext }
     if block.kind.isVerbatim {
       linkReferences = []
       inlineDelimiters = []
@@ -579,7 +597,8 @@ package struct LinePreservation: Equatable, Sendable {
       linkReferences: nextRefs, inlineDelimiters: nextDelimiters,
       inlineSources: inlineSources, inlineLinkFormats: nextLinkFormats,
       spans: spans, text: text, block: block,
-      lineEnding: lineEnding, hasLeadingBOM: hasLeadingBOM)
+      lineEnding: lineEnding, hasLeadingBOM: hasLeadingBOM,
+      literalContext: literalContext)
   }
 
   func removing(
@@ -645,7 +664,8 @@ package struct LinePreservation: Equatable, Sendable {
       linkReferences: nextRefs, inlineDelimiters: nextDelimiters,
       inlineSources: inlineSources, inlineLinkFormats: nextLinkFormats,
       spans: spans, text: text, block: block,
-      lineEnding: lineEnding, hasLeadingBOM: hasLeadingBOM)
+      lineEnding: lineEnding, hasLeadingBOM: hasLeadingBOM,
+      literalContext: literalContext)
   }
 
   func slice(
@@ -704,6 +724,10 @@ package struct LinePreservation: Equatable, Sendable {
     original == other.original
       && lineEnding == other.lineEnding
       && hasLeadingBOM == other.hasLeadingBOM
+      && quote == other.quote
+      && leadingSpaces == other.leadingSpaces
+      && contentColumn == other.contentColumn
+      && paragraphIndent == other.paragraphIndent
       && literalContext == other.literalContext
       && linkReferences == other.linkReferences
       && inlineDelimiters == other.inlineDelimiters
