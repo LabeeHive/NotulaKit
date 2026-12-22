@@ -856,29 +856,29 @@ public enum MarkdownCodec {
         if line.block.quote < active.quote {
           protectedBlock = nil
         } else if active.kind == .htmlUntilBlank && line.block.kind == .paragraph
-          && !hasParagraphContent(line.text)
+          && !hasParagraphContent(protectedBlockBodyUnits(for: line, quote: active.quote))
         {
           protectedBlock = nil
-        } else if line.block.kind != .paragraph || !line.spans.isEmpty {
+        } else if line.block.kind != .paragraph || !line.spans.isEmpty
+          || (active.kind == .htmlUntilBlank && line.block.quote > active.quote)
+        {
           if active.kind == .htmlUntilBlank {
             inserted[index, default: []].append(
               BlockSyntax.prefix(for: BlockStyle(quote: active.quote), indent: 0, isEmpty: true))
           }
           protectedBlock = nil
         } else {
+          let bodyUnits: [UInt16]
           if let original = line.original {
             printed.append(.original(original))
+            bodyUnits = stripQuotes(Array(original.utf16), limit: active.quote).rest
           } else {
             hasEditedLine = true
             let prefix = BlockSyntax.prefix(
               for: line.block, indent: 0, isEmpty: line.text.isEmpty)
-            printed.append(.units(prefix + line.text))
-          }
-          let bodyUnits: [UInt16]
-          if let original = line.original {
-            bodyUnits = stripQuotes(Array(original.utf16), limit: active.quote).rest
-          } else {
-            bodyUnits = line.text
+            let emitted = prefix + line.text
+            printed.append(.units(emitted))
+            bodyUnits = stripQuotes(emitted, limit: active.quote).rest
           }
           if closesProtectedBlock(active.kind, content: bodyUnits) {
             protectedBlock = nil
@@ -934,7 +934,9 @@ public enum MarkdownCodec {
           fenceListColumn = 0
         }
       }
-      if index > 0, lines[index - 1].block.kind.isVerbatim, line.block.kind.isAlert {
+      if index > 0, lines[index - 1].block.kind.isVerbatim, lines[index - 1].block.quote > 0,
+        line.block.kind.isAlert
+      {
         inserted[index, default: []].append([])
       } else if index > 0,
         lines[index - 1].block.kind.isTable || line.block.kind.isAlert,
@@ -1224,9 +1226,21 @@ public enum MarkdownCodec {
                   in: lines, after: index, quote: effective.block.quote)
               })
             {
-              hasOpenedProtectedBlock = true
-              if !opened.closesOnSameLine {
-                protectedBlock = ProtectedBlock(kind: opened.kind, quote: effective.block.quote)
+              let canKeepOpen =
+                !(effective.block.hardBreak != .none && continuesParagraphAfter(index, in: lines))
+                && (opened.closesOnSameLine || opened.kind == .htmlUntilBlank
+                  || hasOnlyPlainProtectedLinesUntilClose(
+                    opened.kind, in: lines, after: index, quote: effective.block.quote))
+              if canKeepOpen {
+                hasOpenedProtectedBlock = true
+                if !opened.closesOnSameLine {
+                  protectedBlock = ProtectedBlock(kind: opened.kind, quote: effective.block.quote)
+                }
+              } else {
+                effective = LineContent(
+                  text: line.text, spans: line.spans, block: line.block,
+                  linkReferences: line.linkReferences, inlineDelimiters: line.inlineDelimiters,
+                  inlineSources: line.inlineSources, inlineLinkFormats: line.inlineLinkFormats)
               }
             } else if effective.originalParagraphIndent == nil, hasParagraphContent(effective.text)
             {
@@ -1400,9 +1414,10 @@ public enum MarkdownCodec {
           })
       {
         let canKeepOpen =
-          opened.closesOnSameLine || opened.kind == .htmlUntilBlank
-          || hasOnlyPlainProtectedLinesUntilClose(
-            opened.kind, in: lines, after: index, quote: effective.block.quote)
+          !(effective.block.hardBreak != .none && continuesParagraphAfter(index, in: lines))
+          && (opened.closesOnSameLine || opened.kind == .htmlUntilBlank
+            || hasOnlyPlainProtectedLinesUntilClose(
+              opened.kind, in: lines, after: index, quote: effective.block.quote))
         if canKeepOpen {
           let prefix = BlockSyntax.prefix(
             for: effective.block, indent: 0, isEmpty: effective.text.isEmpty)
@@ -1418,15 +1433,28 @@ public enum MarkdownCodec {
         if shouldBuildLineMap {
           hasProtectedBlockRisk = true
         }
-        if let lessThan = effective.text.firstIndex(of: 0x3C) {
+        let openerUnit: UInt16
+        switch opened.kind {
+        case .mathBlock: openerUnit = 0x24
+        case .obsidianComment: openerUnit = 0x25
+        default: openerUnit = 0x3C
+        }
+        if let openerOffset = effective.text.firstIndex(of: openerUnit) {
           let prefix = BlockSyntax.prefix(
             for: effective.block, indent: 0, isEmpty: effective.text.isEmpty)
           var escaped = MarkdownLine.printBody(effective) ?? effective.text
-          if let index = escaped.firstIndex(of: 0x3C), index == lessThan {
-            escaped.insert(0x5C, at: index)
+          if let escapedOffset = escaped.firstIndex(of: openerUnit), escapedOffset == openerOffset {
+            escaped.insert(0x5C, at: escapedOffset)
           }
-          printed.append(.units(prefix + escaped))
-          paragraphRunEligible[index] = hasParagraphContent(effective.text)
+          let hasContinuingParagraph = continuesParagraphAfter(index, in: lines)
+          let output = applyHardBreakSuffix(
+            prefix + escaped, for: effective, continuesParagraph: hasContinuingParagraph)
+          if output.contains(0x5B) || !effective.linkReferences.isEmpty {
+            bracketLines.append((index, 0, false))
+          }
+          printed.append(.units(output))
+          paragraphRunEligible[index] =
+            hasParagraphContent(effective.text) || effective.block.hardBreak == .backslash
           columns.removeAll()
           listQuote = effective.block.quote
           isPreviousSetextCandidate = hasParagraphContent(effective.text)
@@ -1926,11 +1954,17 @@ public enum MarkdownCodec {
     let quote = line.block.quote
     let blankInQuote = BlockSyntax.prefix(for: BlockStyle(quote: quote), indent: 0, isEmpty: true)
     if previous.block.kind.isTable, previous.block.quote == quote {
-      if line.block.kind == .tableHeader { return blankInQuote }
-      if line.block.kind == .paragraph, !line.isEmpty,
-        !BlockSyntax.startsInterruptingHTMLBlock(line.text)
-      {
-        return blankInQuote
+      if line.block.kind == .tableHeader || line.block.kind.isAttachment { return blankInQuote }
+      if line.block.kind == .paragraph {
+        let rawContent =
+          line.original.map { stripQuotes(Array($0.utf16), limit: quote).rest } ?? line.text
+        let hasContent =
+          line.original != nil ? hasParagraphContent(rawContent) : hasPrintedContent(line)
+        let interruptsHTML =
+          line.spans.isEmpty && BlockSyntax.startsInterruptingHTMLBlock(rawContent)
+        if hasContent, !interruptsHTML {
+          return blankInQuote
+        }
       }
     }
     if line.block.kind.isAlert, quote == 1, previous.block.quote > 0 { return [] }
@@ -2015,7 +2049,10 @@ public enum MarkdownCodec {
   }
 
   private static func hasPrintedContent(_ line: LineContent) -> Bool {
-    !line.spans.isEmpty || hasParagraphContent(line.text)
+    if line.block.kind.isList {
+      return !line.text.isEmpty || !line.spans.isEmpty
+    }
+    return !line.spans.isEmpty || hasParagraphContent(line.text)
   }
 
   private static func hasParagraphContent(_ units: [UInt16]) -> Bool {
@@ -2161,15 +2198,23 @@ public enum MarkdownCodec {
   private static func fencePlan(_ lines: [LineContent]) -> [Int: String] {
     var result: [Int: String] = [:]
     var openIndex: Int?
+    var originalMarker = "```"
     var unit: Character = "`"
     var length = 3
-    var needed = 0
+    var neededAtIndent = 0
+    var neededAtZero = 0
     var quote = 0
     var indent = 0
     var listColumn = 0
     func finish() {
       guard let open = openIndex else { return }
-      result[open] = String(repeating: unit, count: max(length, needed + 1))
+      let promotedLength = max(length, neededAtIndent + 1)
+      let candidate = String(repeating: unit, count: promotedLength)
+      if candidate != originalMarker {
+        result[open] = String(repeating: unit, count: max(promotedLength, neededAtZero + 1))
+      } else {
+        result[open] = originalMarker
+      }
       openIndex = nil
       listColumn = 0
     }
@@ -2185,10 +2230,12 @@ public enum MarkdownCodec {
           finish()
         } else {
           openIndex = index
+          originalMarker = current
           unit = current.first ?? "`"
           if unit == "`", lines[index].text.contains(0x60) { unit = "~" }
           length = current.count
-          needed = 0
+          neededAtIndent = 0
+          neededAtZero = 0
           quote = lines[index].block.quote
           indent = openingFenceIndent(lines[index])
           listColumn = openingFenceListColumn(lines[index])
@@ -2200,7 +2247,13 @@ public enum MarkdownCodec {
           let runScalar = Unicode.Scalar(run.unit), Character(runScalar) == unit,
           run.hasOnlyTrailingWhitespace
         {
-          needed = max(needed, run.length)
+          neededAtIndent = max(neededAtIndent, run.length)
+        }
+        if let run = BlockSyntax.fenceRun(lines[index].text),
+          let runScalar = Unicode.Scalar(run.unit), Character(runScalar) == unit,
+          run.hasOnlyTrailingWhitespace
+        {
+          neededAtZero = max(neededAtZero, run.length)
         }
       default:
         if openIndex != nil { finish() }
@@ -2331,6 +2384,19 @@ public enum MarkdownCodec {
     return false
   }
 
+  private static func protectedBlockBodyUnits(
+    for line: LineContent, quote: Int
+  ) -> [UInt16] {
+    if let original = line.original {
+      return stripQuotes(Array(original.utf16), limit: quote).rest
+    }
+    if line.block.quote <= quote {
+      return line.text
+    }
+    let extraQuote = BlockStyle(quote: line.block.quote - quote)
+    return BlockSyntax.prefix(for: extraQuote, indent: 0, isEmpty: line.text.isEmpty) + line.text
+  }
+
   private static func hasClosingMathLine(
     in lines: [LineContent], after index: Int, quote: Int
   ) -> Bool {
@@ -2338,10 +2404,8 @@ public enum MarkdownCodec {
     for next in (index + 1)..<lines.count {
       let candidate = lines[next]
       if candidate.block.quote < quote { return false }
-      if candidate.block.kind != .paragraph || !candidate.spans.isEmpty { return false }
-      let content =
-        candidate.original.map { stripQuotes(Array($0.utf16), limit: quote).rest }
-        ?? candidate.text
+      guard candidate.block.kind == .paragraph, candidate.spans.isEmpty else { continue }
+      let content = protectedBlockBodyUnits(for: candidate, quote: quote)
       if isMathFenceLine(content) { return true }
     }
     return false
@@ -2354,10 +2418,10 @@ public enum MarkdownCodec {
     for next in (index + 1)..<lines.count {
       let candidate = lines[next]
       if candidate.block.quote < quote { return false }
-      if candidate.block.kind != .paragraph || !candidate.spans.isEmpty { return false }
       let content =
-        candidate.original.map { stripQuotes(Array($0.utf16), limit: quote).rest }
-        ?? candidate.text
+        candidate.block.kind == .paragraph
+        ? protectedBlockBodyUnits(for: candidate, quote: quote)
+        : candidate.text
       if containsDoublePercent(content, from: 0) { return true }
     }
     return false
@@ -2446,10 +2510,12 @@ public enum MarkdownCodec {
     for next in (index + 1)..<lines.count {
       let candidate = lines[next]
       if candidate.block.quote < quote { return true }
-      if candidate.block.kind != .paragraph || !candidate.spans.isEmpty { return false }
-      let content =
-        candidate.original.map { stripQuotes(Array($0.utf16), limit: quote).rest }
-        ?? candidate.text
+      if candidate.block.kind != .paragraph || !candidate.spans.isEmpty
+        || candidate.block.quote != quote
+      {
+        return false
+      }
+      let content = protectedBlockBodyUnits(for: candidate, quote: quote)
       if closesProtectedBlock(kind, content: content) { return true }
     }
     return true
@@ -2502,14 +2568,17 @@ public enum MarkdownCodec {
         nextContent = next.text
       }
       if let nextContent,
-        openingProtectedBlock(
+        let opened = openingProtectedBlock(
           for: nextContent, quote: next.block.quote,
           hasClosingMath: {
             hasClosingMathLine(in: lines, after: index + 1, quote: next.block.quote)
           },
           hasClosingObsidianComment: {
             hasClosingObsidianCommentLine(in: lines, after: index + 1, quote: next.block.quote)
-          }) != nil
+          }),
+        opened.closesOnSameLine || opened.kind == .htmlUntilBlank
+          || hasOnlyPlainProtectedLinesUntilClose(
+            opened.kind, in: lines, after: index + 1, quote: next.block.quote)
       {
         return false
       }

@@ -11,6 +11,7 @@ package final class IncrementalMarkdownExporter {
     var hasLeadingBOM: Bool
     var hasLinkReferences: Bool
     var hasAttachments: Bool
+    var adapterSyntaxIDs: [String]
     var hasFrontmatterCandidateAtStart: Bool
     var hasProtectedBlockRisk: Bool
     var versions: [Int]
@@ -21,7 +22,8 @@ package final class IncrementalMarkdownExporter {
 
     init(
       document: NoteDocument,
-      result: MarkdownCodec.ExportMapResult
+      result: MarkdownCodec.ExportMapResult,
+      adapterSyntaxIDs: [String]
     ) {
       self.document = document
       structureVersion = document.structureVersion
@@ -31,6 +33,7 @@ package final class IncrementalMarkdownExporter {
       hasLeadingBOM = result.hasLeadingBOM
       hasLinkReferences = result.hasLinkReferences
       hasAttachments = result.hasAttachments
+      self.adapterSyntaxIDs = adapterSyntaxIDs
       hasFrontmatterCandidateAtStart = result.hasFrontmatterCandidateAtStart
       hasProtectedBlockRisk = result.hasProtectedBlockRisk
       versions = document.paragraphs.map(\.version)
@@ -69,7 +72,7 @@ package final class IncrementalMarkdownExporter {
       cached.structureVersion == document.structureVersion,
       cached.blockVersion == document.blockVersion,
       cached.lineEnding == document.lineEnding,
-      attachmentAdapters.isEmpty || !cached.hasAttachments
+      !cached.hasAttachments || (attachmentAdapters.isEmpty && cached.adapterSyntaxIDs.isEmpty)
     {
       if cached.contentVersion == document.contentVersion {
         return cached.output
@@ -93,7 +96,8 @@ package final class IncrementalMarkdownExporter {
   ) -> String {
     let result = MarkdownCodec.exportMarkdownWithLineMap(
       document.contents, lineEnding: document.lineEnding, attachmentAdapters: attachmentAdapters)
-    cache = Cache(document: document, result: result)
+    cache = Cache(
+      document: document, result: result, adapterSyntaxIDs: attachmentAdapters.map(\.syntaxID))
     return result.output
   }
 

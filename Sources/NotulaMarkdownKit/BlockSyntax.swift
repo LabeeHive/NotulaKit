@@ -225,7 +225,7 @@ public enum BlockSyntax {
     let line = String(decoding: units[start...], as: UTF16.self)
     guard line.hasPrefix("<") else { return false }
     let lower = line.lowercased()
-    for tag in ["<script", "<pre", "<style"] where lower.hasPrefix(tag) {
+    for tag in ["<script", "<pre", "<style", "<textarea"] where lower.hasPrefix(tag) {
       let rest = lower.dropFirst(tag.count)
       if rest.isEmpty || rest.first == " " || rest.first == "\t" || rest.first == ">" {
         return true

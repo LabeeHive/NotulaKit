@@ -3,13 +3,18 @@ import NotulaKit
 
 public enum InputRules {
   public static func blockPrefix(_ content: LineContent, caret: Int) -> InputRuleResult? {
-    guard caret > 0, caret <= content.length, content.text[caret - 1] == 0x20 else { return nil }
+    guard !content.isAutomaticFormattingDisabled,
+      caret > 0, caret <= content.length, content.text[caret - 1] == 0x20
+    else { return nil }
     let typed = Array(content.text[..<caret])
     let rest = content.slice(caret..<content.length)
     let block = content.block
     func converted(_ kind: BlockKind, depth: Int = 0, quote: Int? = nil) -> InputRuleResult {
       let style = BlockStyle(kind: kind, depth: depth, quote: quote ?? block.quote)
-      return InputRuleResult(content: rest.withBlock(style), caretOffset: 0)
+      var next = rest.withBlock(style)
+      next.hasLeadingBOM = content.hasLeadingBOM
+      next.originalLineEnding = content.originalLineEnding
+      return InputRuleResult(content: next, caretOffset: 0)
     }
     switch block.kind {
     case .paragraph:
@@ -56,7 +61,9 @@ public enum InputRules {
   }
 
   public static func fence(_ content: LineContent) -> (marker: String, info: String)? {
-    guard content.block.kind == .paragraph, content.spans.isEmpty else { return nil }
+    guard !content.isAutomaticFormattingDisabled,
+      content.block.kind == .paragraph, content.spans.isEmpty
+    else { return nil }
     let text = content.string
     guard text.hasPrefix("```") || text.hasPrefix("~~~") else { return nil }
     let marker = String(text.prefix(3))
@@ -86,10 +93,8 @@ public enum InputRules {
     } else {
       return nil
     }
-    let linked = LineContent(
-      text: content.text, spans: content.spans + [link], block: content.block,
-      linkReferences: content.linkReferences, inlineDelimiters: content.inlineDelimiters,
-      inlineSources: content.inlineSources, inlineLinkFormats: content.inlineLinkFormats)
+    let linked = content.withPreservedLineMetadata(
+      text: content.text, spans: content.spans + [link], block: content.block)
     guard linked.spans.contains(link) else { return nil }
     return InputRuleResult(content: linked, caretOffset: end + 1)
   }
@@ -175,7 +180,9 @@ public enum InputRules {
   }
 
   public static func pending(_ content: LineContent, at caret: Int) -> InputRuleResult? {
-    guard !content.block.kind.isVerbatim, caret > 0, caret <= content.length else { return nil }
+    guard !content.block.kind.isVerbatim, !content.isAutomaticFormattingDisabled,
+      caret > 0, caret <= content.length
+    else { return nil }
     if let linked = linkify(content, before: caret) {
       return InputRuleResult(content: linked.content, caretOffset: caret)
     }
@@ -219,8 +226,10 @@ public enum InputRules {
                 inlineLinkFormats: parsed.inlineLinkFormats))
             merged.append(after)
             let removed = suffix.count - parsed.text.count
-            return InputRuleResult(
-              content: merged.withBlock(content.block), caretOffset: offset - removed)
+            var result = merged.withBlock(content.block)
+            result.hasLeadingBOM = content.hasLeadingBOM
+            result.originalLineEnding = content.originalLineEnding
+            return InputRuleResult(content: result, caretOffset: offset - removed)
           }
         }
       }

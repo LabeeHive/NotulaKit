@@ -141,7 +141,7 @@ public enum MarkdownLine {
     let prefix = BlockSyntax.prefix(for: block, indent: indent, isEmpty: content.text.isEmpty)
     for candidate in leadingVariants(body, kind: block.kind) {
       let line = prefix + candidate
-      if matches(line, source, references: references) { return line }
+      if matches(line, source, indent: indent, references: references) { return line }
     }
     if block.kind == .paragraph, block.quote == 1, isAlertHeader(body),
       let bracket = body.firstIndex(of: 0x5B)
@@ -158,9 +158,12 @@ public enum MarkdownLine {
   }
 
   private static func matches(
-    _ line: [UInt16], _ content: LineContent, references: LinkReferenceTable
+    _ line: [UInt16], _ content: LineContent, indent: Int, references: LinkReferenceTable
   ) -> Bool {
-    let syntax = BlockSyntax.parse(line, fence: nil)
+    let listColumns = indent > 0 && content.block.kind.isList ? [indent] : []
+    let syntax = BlockSyntax.parse(
+      line, fence: nil, continuingParagraphIn: nil,
+      listColumns: listColumns, listQuote: content.block.quote)
     guard syntax.quote == content.block.quote, syntax.kind == content.block.kind else {
       return false
     }
@@ -209,29 +212,43 @@ public enum MarkdownLine {
       escaped.insert(0x5C, at: digits)
       variants.append(escaped)
     }
+    let leadingEscaped: [UInt16]?
+    if let leading = body.first, leading == 0x20 || leading == 0x09 {
+      switch kind {
+      case .paragraph, .bullet, .ordered, .heading:
+        let entity = leading == 0x20 ? "&#32;" : "&#9;"
+        leadingEscaped = Array(entity.utf16) + Array(body.dropFirst())
+      default:
+        leadingEscaped = nil
+      }
+    } else {
+      leadingEscaped = nil
+    }
     if case .heading = kind {
-      var trimmedEnd = body.count
-      while trimmedEnd > 0, body[trimmedEnd - 1] == 0x20 || body[trimmedEnd - 1] == 0x09 {
-        trimmedEnd -= 1
-      }
-      var hashStart = trimmedEnd
-      while hashStart > 0, body[hashStart - 1] == 0x23 {
-        hashStart -= 1
-      }
-      if hashStart < trimmedEnd {
-        var escaped = body
-        escaped.insert(0x5C, at: hashStart)
-        variants.append(escaped)
-      }
-      if trimmedEnd < body.count {
-        let trailing = body[body.count - 1]
-        let entity = trailing == 0x20 ? "&#32;" : "&#9;"
-        variants.append(Array(body.dropLast()) + Array(entity.utf16))
+      let bases = leadingEscaped.map { [body, $0] } ?? [body]
+      for base in bases {
+        var trimmedEnd = base.count
+        while trimmedEnd > 0, base[trimmedEnd - 1] == 0x20 || base[trimmedEnd - 1] == 0x09 {
+          trimmedEnd -= 1
+        }
+        var hashStart = trimmedEnd
+        while hashStart > 0, base[hashStart - 1] == 0x23 {
+          hashStart -= 1
+        }
+        if hashStart < trimmedEnd {
+          var escaped = base
+          escaped.insert(0x5C, at: hashStart)
+          variants.append(escaped)
+        }
+        if trimmedEnd < base.count {
+          let trailing = base[base.count - 1]
+          let entity = trailing == 0x20 ? "&#32;" : "&#9;"
+          variants.append(Array(base.dropLast()) + Array(entity.utf16))
+        }
       }
     }
-    if kind == .paragraph, let leading = body.first, leading == 0x20 || leading == 0x09 {
-      let entity = leading == 0x20 ? "&#32;" : "&#9;"
-      variants.append(Array(entity.utf16) + Array(body.dropFirst()))
+    if let leadingEscaped {
+      variants.append(leadingEscaped)
     }
     return variants
   }
@@ -240,7 +257,8 @@ public enum MarkdownLine {
     _ units: [UInt16], block: BlockStyle
   ) -> [UInt16] {
     guard block.kind == .paragraph, block.hardBreak == .none,
-      units.count >= 2, units[units.count - 1] == 0x20, units[units.count - 2] == 0x20
+      units.count >= 2, units[units.count - 1] == 0x20, units[units.count - 2] == 0x20,
+      units.contains(where: { $0 != 0x20 && $0 != 0x09 })
     else {
       return units
     }

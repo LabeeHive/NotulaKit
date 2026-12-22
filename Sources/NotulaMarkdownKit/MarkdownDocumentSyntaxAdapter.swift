@@ -43,7 +43,10 @@ struct MarkdownDocumentSyntaxAdapter: DocumentSyntaxAdapterProtocol {
     default:
       printed = TableSyntax.printRow(content)
     }
-    return LineContent(text: printed, block: BlockStyle(quote: content.block.quote))
+    var demoted = LineContent(text: printed, block: BlockStyle(quote: content.block.quote))
+    demoted.hasLeadingBOM = content.hasLeadingBOM
+    demoted.originalLineEnding = content.originalLineEnding
+    return demoted
   }
 
   package func stripUnresolvedLinkReferences(in lines: [LineContent]) -> [LineContent] {
