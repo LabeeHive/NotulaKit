@@ -18,6 +18,7 @@
 
     private static let spellingAnnotationKey = "spelling"
     private static let markdownPasteboardType = "jp.labee.NotulaKit.markdown"
+    private static let legacyMarkdownPasteboardType = "net.daringfireball.markdown"
     private static let fragmentPasteboardType = "jp.labee.NotulaKit.fragment"
     private static let accessibilityNotificationInterval: Duration = .milliseconds(250)
     private static let minAttachmentResizeWidth: CGFloat = 48
@@ -278,18 +279,18 @@
             )
           }
         }
-      }
-      commands.append(
-        UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(openLinkCommand))
-      )
-      if !isReadOnly {
-        commands.insert(
-          UIKeyCommand(
-            input: "z", modifierFlags: [.command, .shift], action: #selector(redoCommand)),
-          at: 0)
-        commands.insert(
-          UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(undoCommand)),
-          at: 0)
+        if !isReadOnly {
+          commands.insert(
+            UIKeyCommand(
+              input: "z", modifierFlags: [.command, .shift], action: #selector(redoCommand)),
+            at: 0)
+          commands.insert(
+            UIKeyCommand(input: "z", modifierFlags: .command, action: #selector(undoCommand)),
+            at: 0)
+        }
+        commands.append(
+          UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(openLinkCommand))
+        )
       }
       for command in commands {
         command.wantsPriorityOverSystemBehavior = true
@@ -360,21 +361,27 @@
       get { NoteTextRange(model.linearSelection) }
       set {
         guard let range = (newValue as? NoteTextRange)?.range else { return }
-        if model.marked == nil && range == model.linearSelection {
+        let bounded = clampedRange(range)
+        if model.marked == nil && bounded == model.linearSelection {
           return
         }
         if let marked = model.linearMarked {
-          if range.lowerBound >= marked.lowerBound && range.upperBound <= marked.upperBound {
+          if bounded.lowerBound >= marked.lowerBound && bounded.upperBound <= marked.upperBound {
             return
           }
+          inputDelegate?.textWillChange(self)
+          inputDelegate?.selectionWillChange(self)
           if isReadOnly {
             model.cancelComposition()
           } else {
-            model.commitMarked()
+            edit { model.commitMarked() }
           }
+          inputDelegate?.selectionDidChange(self)
+          inputDelegate?.textDidChange(self)
         }
-        let anchor = model.position(linear: range.lowerBound)
-        let head = model.position(linear: range.upperBound)
+        let finalRange = clampedRange(bounded)
+        let anchor = model.position(linear: finalRange.lowerBound)
+        let head = model.position(linear: finalRange.upperBound)
         if anchor == head {
           model.setCaret(anchor)
         } else {
@@ -454,12 +461,17 @@
     // MARK: Content
 
     public func load(markdown: String) {
+      inputDelegate?.textWillChange(self)
+      inputDelegate?.selectionWillChange(self)
       pendingExport?.cancel()
       pendingExport = nil
       markdownExporter.reset()
       lastMarkdown = markdown
       activeResizeDrag = nil
       attachmentResizer = EditorAttachmentResizer()
+      if model.marked != nil {
+        model.cancelComposition()
+      }
       model = Self.makeModel(markdown: markdown, attachmentAdapters: attachmentAdapters)
       exportedRevision = model.revision
       headingOutline = EditorHeadingOutline(model: model, layout: layout)
@@ -473,6 +485,8 @@
       relayout()
       checkVisibleSpelling()
       render()
+      inputDelegate?.selectionDidChange(self)
+      inputDelegate?.textDidChange(self)
       postAccessibilityLayoutChangedIfNeeded()
       onBridgeStateChange?()
     }
@@ -481,26 +495,42 @@
       guard !Self.areUTF8BytesEqual(markdown, lastMarkdown) else { return }
       pendingExport?.cancel()
       pendingExport = nil
-      markdownExporter.reset()
       cancelAllAttachmentPreviews()
-      inputDelegate?.textWillChange(self)
-      inputDelegate?.selectionWillChange(self)
-      model.cancelComposition()
-      _ = model.applyExternal(
-        source: markdown, codec: GFMMarkdownCodec(attachmentAdapters: attachmentAdapters))
-      lastMarkdown = markdown
-      exportedRevision = model.revision
-      if !headingOutline.collapsedHeadingIDs.isEmpty {
-        headingOutline.syncCollapsedState(visibleRect: viewportVisibleRect)
+      let hadMarkedText = model.marked != nil
+      if hadMarkedText {
+        inputDelegate?.textWillChange(self)
+        inputDelegate?.selectionWillChange(self)
+        model.cancelComposition()
       }
-      annotations.removeAll()
-      relayout()
-      checkVisibleSpelling()
-      render()
-      inputDelegate?.selectionDidChange(self)
-      inputDelegate?.textDidChange(self)
-      postAccessibilityLayoutChangedIfNeeded()
-      onBridgeStateChange?()
+      if model.applyExternal(
+        source: markdown, codec: GFMMarkdownCodec(attachmentAdapters: attachmentAdapters))
+      {
+        if !hadMarkedText {
+          inputDelegate?.textWillChange(self)
+          inputDelegate?.selectionWillChange(self)
+        }
+        markdownExporter.reset()
+        lastMarkdown = markdown
+        exportedRevision = model.revision
+        if !headingOutline.collapsedHeadingIDs.isEmpty {
+          headingOutline.syncCollapsedState(visibleRect: viewportVisibleRect)
+        }
+        annotations.removeAll()
+        relayout()
+        checkVisibleSpelling()
+        render()
+        inputDelegate?.selectionDidChange(self)
+        inputDelegate?.textDidChange(self)
+        postAccessibilityLayoutChangedIfNeeded()
+        onBridgeStateChange?()
+      } else if hadMarkedText {
+        relayout()
+        render()
+        inputDelegate?.selectionDidChange(self)
+        inputDelegate?.textDidChange(self)
+        postAccessibilityLayoutChangedIfNeeded()
+        onBridgeStateChange?()
+      }
     }
 
     // MARK: Layout
@@ -541,11 +571,15 @@
         cancelAttachmentResizeDrag()
       }
       if model.marked != nil {
+        inputDelegate?.textWillChange(self)
+        inputDelegate?.selectionWillChange(self)
         if isReadOnly {
           model.cancelComposition()
         } else {
-          model.commitMarked()
+          edit { model.commitMarked() }
         }
+        inputDelegate?.selectionDidChange(self)
+        inputDelegate?.textDidChange(self)
       }
       if pendingExport != nil {
         flushExport()
@@ -636,8 +670,9 @@
 
     public func insertText(_ text: String) {
       guard !isReadOnly else { return }
+      let isNewline = text == "\n" || text == "\r" || text == "\r\n"
       if !isForwardingDeclinedPresses, model.marked == nil {
-        if text == "\n", interceptKeyIfNeeded(.returnKey) {
+        if isNewline, interceptKeyIfNeeded(.returnKey) {
           return
         }
         if text == "\t", interceptKeyIfNeeded(.tab) {
@@ -645,9 +680,14 @@
         }
       }
       edit {
-        if text == "\n" {
+        if isNewline {
           model.commitMarked()
           model.newline()
+        } else if text == "\t" {
+          model.commitMarked()
+          if !model.moveCell(forward: true) {
+            model.indent(by: 1)
+          }
         } else if text.utf8.count < 5 || !model.insertAttachment(text, adapters: attachmentAdapters)
         {
           model.insert(text)
@@ -690,7 +730,7 @@
     }
 
     @objc public func undoCommand() {
-      guard !isReadOnly else { return }
+      guard !isReadOnly, model.marked == nil else { return }
       inputDelegate?.textWillChange(self)
       inputDelegate?.selectionWillChange(self)
       edit { model.undo() }
@@ -708,7 +748,7 @@
     }
 
     @objc public func redoCommand() {
-      guard !isReadOnly else { return }
+      guard !isReadOnly, model.marked == nil else { return }
       inputDelegate?.textWillChange(self)
       inputDelegate?.selectionWillChange(self)
       edit { model.redo() }
@@ -807,19 +847,21 @@
         return !isReadOnly && model.selection != nil
       case #selector(paste(_:)):
         return !isReadOnly
+          && model.marked == nil
           && (UIPasteboard.general.hasStrings
             || UIPasteboard.general.contains(pasteboardTypes: [
-              Self.fragmentPasteboardType, Self.markdownPasteboardType, UTType.html.identifier,
+              Self.fragmentPasteboardType, Self.markdownPasteboardType,
+              Self.legacyMarkdownPasteboardType, UTType.html.identifier,
             ])
-            || onBeforePaste != nil)
+            || (onBeforePaste != nil && !UIPasteboard.general.types.isEmpty))
       case #selector(selectAll(_:)):
         return model.linearLength > 0
       case #selector(select(_:)):
         return model.selection == nil && model.linearLength > 0
       case #selector(undoCommand):
-        return !isReadOnly && model.history.canUndo
+        return !isReadOnly && model.marked == nil && model.history.canUndo
       case #selector(redoCommand):
-        return !isReadOnly && model.history.canRedo
+        return !isReadOnly && model.marked == nil && model.history.canRedo
       case #selector(insertTabCommand), #selector(insertBacktabCommand),
         #selector(insertLineBreakCommand), #selector(toggleBoldCommand),
         #selector(toggleItalicCommand), #selector(toggleCodeCommand),
@@ -877,7 +919,7 @@
     }
 
     public override func paste(_ sender: Any?) {
-      guard !isReadOnly else { return }
+      guard !isReadOnly, model.marked == nil else { return }
       let fragmentData = UIPasteboard.general.data(forPasteboardType: Self.fragmentPasteboardType)
       let hasValidFragment = fragmentData.flatMap(RichTextFragment.init(data:)) != nil
       let explicitMarkdown = pasteboardMarkdown()
@@ -2128,22 +2170,40 @@
 
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
       let point = gesture.location(in: self)
-      if let headingIndex = layout.headingFoldHit(at: point),
+      let hadMarkedText = model.marked != nil
+      if hadMarkedText {
+        inputDelegate?.textWillChange(self)
+        inputDelegate?.selectionWillChange(self)
+        if isReadOnly {
+          model.cancelComposition()
+        } else {
+          edit { model.commitMarked() }
+        }
+        inputDelegate?.selectionDidChange(self)
+        inputDelegate?.textDidChange(self)
+      }
+      if !hadMarkedText, let headingIndex = layout.headingFoldHit(at: point),
         toggleHeadingFold(at: headingIndex)
       {
         return
       }
       if !isReadOnly, let paragraph = layout.checkboxHit(at: point) {
         if !isFirstResponder { _ = becomeFirstResponder() }
+        inputDelegate?.textWillChange(self)
+        inputDelegate?.selectionWillChange(self)
         edit { model.toggleTask(paragraph: paragraph) }
+        inputDelegate?.selectionDidChange(self)
+        inputDelegate?.textDidChange(self)
         return
       }
-      if let onAttachmentActivate, let attachmentHit = layout.attachmentHit(at: point) {
+      if !hadMarkedText, let onAttachmentActivate,
+        let attachmentHit = layout.attachmentHit(at: point)
+      {
         onAttachmentActivate(attachmentHit.reference)
         return
       }
       let position = layout.position(at: point)
-      if model.marked == nil, model.selection == nil {
+      if !hadMarkedText, model.marked == nil, model.selection == nil {
         if isReadOnly || !isFirstResponder, activateLink(at: position) {
           return
         }
@@ -2151,7 +2211,7 @@
           return
         }
       }
-      guard isFirstResponder, model.selection == nil, model.marked == nil,
+      guard !hadMarkedText, isFirstResponder, model.selection == nil, model.marked == nil,
         position == model.caret
       else { return }
       let rect = caretFrame
@@ -2312,13 +2372,16 @@
 
     private func pasteboardMarkdown() -> String? {
       let pasteboard = UIPasteboard.general
-      if let value = pasteboard.value(forPasteboardType: Self.markdownPasteboardType) as? String {
-        return value
-      }
-      if let data = pasteboard.data(forPasteboardType: Self.markdownPasteboardType),
-        let text = String(data: data, encoding: .utf8)
-      {
-        return text
+      let types = [Self.markdownPasteboardType, Self.legacyMarkdownPasteboardType]
+      for type in types {
+        if let value = pasteboard.value(forPasteboardType: type) as? String {
+          return value
+        }
+        if let data = pasteboard.data(forPasteboardType: type),
+          let text = String(data: data, encoding: .utf8)
+        {
+          return text
+        }
       }
       return nil
     }
@@ -2575,6 +2638,7 @@
     }
 
     package func flushExport() {
+      guard pendingExport != nil else { return }
       pendingExport?.cancel()
       pendingExport = nil
       guard model.marked == nil else { return }
@@ -2587,6 +2651,28 @@
       render()
       updateCaret()
       onBridgeStateChange?()
+    }
+
+    package func discardMarkedTextIfNeeded() {
+      guard model.marked != nil else { return }
+      inputDelegate?.textWillChange(self)
+      inputDelegate?.selectionWillChange(self)
+      model.cancelComposition()
+      inputDelegate?.selectionDidChange(self)
+      inputDelegate?.textDidChange(self)
+    }
+
+    package func finishMarkedTextIfNeeded() {
+      guard model.marked != nil else { return }
+      inputDelegate?.textWillChange(self)
+      inputDelegate?.selectionWillChange(self)
+      if isReadOnly {
+        model.cancelComposition()
+      } else {
+        edit { model.commitMarked() }
+      }
+      inputDelegate?.selectionDidChange(self)
+      inputDelegate?.textDidChange(self)
     }
   }
 #endif

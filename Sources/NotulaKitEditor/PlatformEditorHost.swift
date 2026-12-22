@@ -77,6 +77,14 @@ import NotulaKit
     func viewRect(forDocumentRect rect: CGRect) -> CGRect {
       view?.viewRect(forDocumentRect: rect) ?? .zero
     }
+
+    func discardMarkedTextIfNeeded() {
+      view?.discardMarkedTextIfNeeded()
+    }
+
+    func finishMarkedTextIfNeeded() {
+      view?.finishMarkedTextIfNeeded()
+    }
   }
 #elseif os(iOS)
   import NotulaKitUIKit
@@ -152,6 +160,14 @@ import NotulaKit
 
     func viewRect(forDocumentRect rect: CGRect) -> CGRect {
       view?.viewRect(forDocumentRect: rect) ?? .zero
+    }
+
+    func discardMarkedTextIfNeeded() {
+      view?.discardMarkedTextIfNeeded()
+    }
+
+    func finishMarkedTextIfNeeded() {
+      view?.finishMarkedTextIfNeeded()
     }
   }
 #endif

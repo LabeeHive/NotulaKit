@@ -976,7 +976,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   // MARK: Commands
 
   package func toggle(_ style: InlineStyle) {
-    guard !isReadOnly else { return }
+    guard !isReadOnly, model.marked == nil else { return }
     edit { model.toggle(style) }
   }
 
@@ -1203,7 +1203,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   }
 
   @objc func paste(_ sender: Any?) {
-    guard !isReadOnly else { return }
+    guard !isReadOnly, model.marked == nil else { return }
     let fragmentData = pasteboard.data(forType: Self.fragmentPasteboardType)
     let hasValidFragment = fragmentData.flatMap(RichTextFragment.init(data:)) != nil
     let explicitMarkdown =
@@ -1215,11 +1215,13 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       return
     }
     let htmlLines = pasteboardHTML().map { HTMLDecoder().decode($0) } ?? []
+    let hasPlainText = plainText.map { !$0.isEmpty } ?? false
     let shouldPasteHTML =
       explicitMarkdown == nil
       && !htmlLines.isEmpty
-      && (plainText == nil || HTMLDecoder.hasRichFormatting(htmlLines))
-    guard hasValidFragment || shouldPasteHTML || text != nil else { return }
+      && (!hasPlainText || HTMLDecoder.hasRichFormatting(htmlLines))
+    let hasText = text.map { !$0.isEmpty } ?? false
+    guard hasValidFragment || shouldPasteHTML || hasText else { return }
     edit {
       if let fragmentData, model.insertFragmentData(fragmentData) {
         return
@@ -1227,41 +1229,45 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       if shouldPasteHTML, model.insertDecodedLines(htmlLines) {
         return
       }
-      if let text, !model.insertAttachment(text, adapters: attachmentAdapters) {
+      if let text, !text.isEmpty, !model.insertAttachment(text, adapters: attachmentAdapters) {
         model.insertMarkdown(text)
       }
     }
   }
 
   @objc func pasteAsPlainText(_ sender: Any?) {
-    guard !isReadOnly else { return }
-    guard let text = pasteboard.string(forType: .string) else { return }
+    guard !isReadOnly, model.marked == nil else { return }
+    guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return }
     edit { model.insertPlainText(text) }
   }
 
   @objc package func undo(_ sender: Any?) {
-    guard !isReadOnly else { return }
+    guard !isReadOnly, model.marked == nil else { return }
     edit { model.undo() }
   }
 
   @objc package func redo(_ sender: Any?) {
-    guard !isReadOnly else { return }
+    guard !isReadOnly, model.marked == nil else { return }
     edit { model.redo() }
   }
 
   package override func selectAll(_ sender: Any?) {
+    finishMarkedText()
     model.selectAll()
     selectionChanged()
   }
 
   package func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
     switch item.action {
-    case #selector(undo(_:)): return !isReadOnly && model.history.canUndo
-    case #selector(redo(_:)): return !isReadOnly && model.history.canRedo
+    case #selector(undo(_:)):
+      return !isReadOnly && model.marked == nil && model.history.canUndo
+    case #selector(redo(_:)):
+      return !isReadOnly && model.marked == nil && model.history.canRedo
     case #selector(copy(_:)): return model.selection != nil
     case #selector(cut(_:)): return !isReadOnly && model.selection != nil
     case #selector(paste(_:)):
       return !isReadOnly
+        && model.marked == nil
         && (pasteboard.data(forType: Self.fragmentPasteboardType) != nil
           || pasteboard.string(forType: Self.markdownPasteboardType) != nil
           || pasteboard.string(forType: Self.legacyMarkdownPasteboardType) != nil
@@ -1269,7 +1275,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
           || pasteboard.string(forType: .string) != nil
           || (onBeforePaste != nil && !(pasteboard.types?.isEmpty ?? true)))
     case #selector(pasteAsPlainText(_:)):
-      return !isReadOnly && pasteboard.string(forType: .string) != nil
+      return !isReadOnly && model.marked == nil && pasteboard.string(forType: .string) != nil
     case #selector(toggleBoldAction(_:)):
       return validateStyleAction(.bold, menuItem: item as? NSMenuItem)
     case #selector(toggleItalicAction(_:)):
@@ -1850,11 +1856,48 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
 
   private func windowKeyChanged() { updateCaret() }
 
+  private static func isStructuralBoundary(_ kind: BlockKind) -> Bool {
+    switch kind {
+    case .tableHeader, .tableDelimiter, .tableRow, .fence, .alert, .rule, .attachment:
+      true
+    case .paragraph, .heading, .bullet, .ordered, .code:
+      false
+    }
+  }
+
   private func deleteTo(_ target: () -> TextPosition) {
+    guard !isReadOnly, model.marked == nil else { return }
     edit {
       if model.selection == nil {
+        let caret = model.caret
         let destination = target()
-        if destination != model.caret { model.select(anchor: model.caret, head: destination) }
+        if destination == caret { return }
+        if destination.paragraph != caret.paragraph {
+          let low = min(caret.paragraph, destination.paragraph)
+          let high = max(caret.paragraph, destination.paragraph)
+          let crossesStructural = (low...high).contains { index in
+            guard index >= 0, index < model.document.count else { return false }
+            return Self.isStructuralBoundary(model.document.paragraphs[index].content.block.kind)
+          }
+          if crossesStructural {
+            let isForward = destination > caret
+            let currentLength = model.document.paragraphs[caret.paragraph].length
+            let edgeOffset = isForward ? currentLength : 0
+            if caret.offset == edgeOffset {
+              if isForward {
+                model.deleteForward()
+              } else {
+                model.deleteBackward()
+              }
+            } else {
+              let clamped = TextPosition(paragraph: caret.paragraph, offset: edgeOffset)
+              model.select(anchor: caret, head: clamped)
+              model.deleteSelection()
+            }
+            return
+          }
+        }
+        model.select(anchor: caret, head: destination)
       }
       if model.selection != nil { model.deleteSelection() }
     }
@@ -1882,17 +1925,20 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   }
 
   private func moveWord(forward: Bool, extending: Bool) {
+    finishMarkedText()
     model.setCaret(wordBoundary(from: model.caret, forward: forward), extending: extending)
     selectionChanged()
   }
 
   private func moveLine(end: Bool, extending: Bool) {
+    finishMarkedText()
     let target = layout.lineBoundary(of: model.caret, upstream: isUpstream, end: end)
     model.setCaret(target.position, extending: extending)
     selectionChanged(upstream: target.upstream)
   }
 
   private func moveParagraphEdge(end: Bool, extending: Bool) {
+    finishMarkedText()
     let caret = model.caret
     let length = model.document.paragraphs[caret.paragraph].length
     var target = TextPosition(paragraph: caret.paragraph, offset: end ? length : 0)
@@ -1908,6 +1954,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   }
 
   private func moveDocumentEdge(end: Bool, extending: Bool) {
+    finishMarkedText()
     let last = model.document.count - 1
     model.setCaret(
       end
@@ -1917,6 +1964,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   }
 
   private func movePage(up: Bool, extending: Bool) {
+    finishMarkedText()
     let height = max(40, visibleRect.height - 40)
     let caret = caretRect
     let x = goalX ?? caret.minX
@@ -1935,14 +1983,15 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
 
   private func wordBoundary(from position: TextPosition, forward: Bool) -> TextPosition {
     let text = model.document.paragraphs[position.paragraph].content.string as NSString
+    let offset = min(max(0, position.offset), text.length)
     if forward {
-      if position.offset >= text.length {
+      if offset >= text.length {
         return position.paragraph + 1 < model.document.count
           ? TextPosition(paragraph: position.paragraph + 1, offset: 0) : position
       }
       var result = text.length
       text.enumerateSubstrings(
-        in: NSRange(location: position.offset, length: text.length - position.offset),
+        in: NSRange(location: offset, length: text.length - offset),
         options: .byWords
       ) { _, range, _, stop in
         result = range.location + range.length
@@ -1950,7 +1999,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       }
       return TextPosition(paragraph: position.paragraph, offset: result)
     }
-    if position.offset == 0 {
+    if offset == 0 {
       guard position.paragraph > 0 else { return position }
       return TextPosition(
         paragraph: position.paragraph - 1,
@@ -1958,7 +2007,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     }
     var result = 0
     text.enumerateSubstrings(
-      in: NSRange(location: 0, length: position.offset), options: [.byWords, .reverse]
+      in: NSRange(location: 0, length: offset), options: [.byWords, .reverse]
     ) { _, range, _, stop in
       result = range.location
       stop.pointee = true
@@ -2448,9 +2497,27 @@ extension NoteTextView: @MainActor NSWritingToolsCoordinator.Delegate {
   }
 
   private func isSelectionInTableCell() -> Bool {
-    let targetIndex = model.selection?.start.paragraph ?? model.caret.paragraph
-    guard targetIndex >= 0, targetIndex < model.document.count else { return false }
-    return model.document.paragraphs[targetIndex].content.block.kind.isTableCells
+    guard let selection = model.selection else {
+      let targetIndex = model.caret.paragraph
+      guard targetIndex >= 0, targetIndex < model.document.count else { return false }
+      return model.document.paragraphs[targetIndex].content.block.kind.isTableCells
+    }
+    let start = selection.start.paragraph
+    let end = selection.end.paragraph
+    guard start >= 0, end < model.document.count, start <= end else { return false }
+    let paragraphs = model.document.paragraphs
+    guard paragraphs[start].content.block.kind.isTableCells,
+      paragraphs[end].content.block.kind.isTableCells
+    else { return false }
+    for index in start...end {
+      if case .tableDelimiter = paragraphs[index].content.block.kind {
+        return false
+      }
+      if !paragraphs[index].content.block.kind.isTableCells {
+        return false
+      }
+    }
+    return true
   }
 }
 
@@ -2502,5 +2569,15 @@ extension NoteTextView {
     needsDisplay = true
     window?.invalidateCursorRects(for: self)
     onBridgeStateChange?()
+  }
+
+  package func discardMarkedTextIfNeeded() {
+    guard model.marked != nil else { return }
+    inputContext?.discardMarkedText()
+    model.cancelComposition()
+  }
+
+  package func finishMarkedTextIfNeeded() {
+    finishMarkedText()
   }
 }
