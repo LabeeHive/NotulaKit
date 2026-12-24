@@ -218,6 +218,53 @@ public enum Edits {
     return (operations, ModelPosition(id: tailID, offset: last.length))
   }
 
+  package static func insertTableCellLines(
+    _ document: NoteDocument,
+    at: ModelPosition,
+    _ lines: [LineContent],
+    rawFallback: String
+  ) -> (operations: [Operation], caret: ModelPosition) {
+    guard let paragraph = document.paragraph(withID: at.id) else {
+      return ([], at)
+    }
+    var combined = LineContent()
+    for line in lines {
+      let cleanText = line.text.map { unit -> UInt16 in
+        (unit == TableCellLayout.separator || unit == 0x0A || unit == 0x0D) ? 0x20 : unit
+      }
+      guard !cleanText.isEmpty else { continue }
+      let sanitized = LineContent(
+        text: cleanText,
+        spans: line.spans,
+        block: .paragraph,
+        linkReferences: line.linkReferences,
+        inlineDelimiters: line.inlineDelimiters,
+        inlineSources: line.inlineSources,
+        inlineLinkFormats: line.inlineLinkFormats)
+      if !combined.isEmpty {
+        combined.append(LineContent(" "))
+      }
+      combined.append(sanitized)
+    }
+    if combined.isEmpty {
+      let flattened = EditorModel.sanitizeForTableCell(rawFallback)
+      guard !flattened.isEmpty else { return ([], at) }
+      return insertPlain(document, at: at, flattened, styles: nil)
+    }
+    let current = paragraph.content
+    let head = current.slice(0..<at.offset)
+    let tail = current.slice(at.offset..<current.length)
+    var merged = head.withBlock(current.block)
+    merged.append(combined)
+    merged.append(tail)
+    merged.hasLeadingBOM = current.hasLeadingBOM
+    merged.originalLineEnding = current.originalLineEnding
+    return (
+      [.setContent(id: at.id, content: merged)],
+      ModelPosition(id: at.id, offset: head.length + combined.length)
+    )
+  }
+
   public static func diffOperations(_ document: NoteDocument, contents: [LineContent])
     -> [Operation]
   {

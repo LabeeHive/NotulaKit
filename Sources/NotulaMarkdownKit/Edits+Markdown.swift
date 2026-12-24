@@ -28,6 +28,9 @@ extension Edits {
     if let clipboard {
       fragment = clipboard.restoringSpans(in: fragment, markdown: markdown)
     }
+    if current.block.kind.isTableCells {
+      return insertTableCellLines(document, at: at, fragment, rawFallback: markdown)
+    }
     return insertLines(document, at: at, fragment)
   }
 }
