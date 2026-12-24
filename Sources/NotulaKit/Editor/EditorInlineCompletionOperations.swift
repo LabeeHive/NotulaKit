@@ -120,6 +120,23 @@ public enum EditorInlineCompletionOperations {
       )
     }
 
+    if !trigger.terminatorUTF16.isEmpty,
+      hasDelimiterOverlap(prefix: prefixUnits, terminator: trigger.terminatorUTF16)
+    {
+      return matchPairedTrigger(
+        trigger: trigger,
+        prefixUnits: prefixUnits,
+        segmentStart: segmentBounds.lowerBound,
+        earliestStart: earliestStart,
+        caretOffset: caretOffset,
+        isBlockCodeContext: isBlockCodeContext,
+        paragraph: paragraph,
+        paragraphIndex: paragraphIndex,
+        model: model,
+        documentID: documentID
+      )
+    }
+
     var candidateStart = caretOffset - prefixLength
     while candidateStart >= earliestStart {
       if !trigger.allowsWhitespaceInQuery,
@@ -179,7 +196,6 @@ public enum EditorInlineCompletionOperations {
     let hasInlineCode = hasInlineCodeContext(
       in: paragraph.content,
       range: candidateStart..<caretOffset,
-      caretOffset: caretOffset,
       activeStyles: model.activeStyles
     )
     let isCodeContext = isBlockCodeContext || hasInlineCode
@@ -208,30 +224,80 @@ public enum EditorInlineCompletionOperations {
     )
   }
 
-  private static func hasInlineCodeContext(
-    in content: LineContent,
-    range: Range<Int>,
+  private static func matchPairedTrigger(
+    trigger: EditorInlineTrigger,
+    prefixUnits: [UInt16],
+    segmentStart: Int,
+    earliestStart: Int,
     caretOffset: Int,
-    activeStyles: Set<InlineStyle>
-  ) -> Bool {
-    if activeStyles.contains(.code) {
-      return true
-    }
-    return content.spans.contains { span in
-      guard span.style == .code else { return false }
-      if span.range.overlaps(range) {
-        return true
+    isBlockCodeContext: Bool,
+    paragraph: Paragraph,
+    paragraphIndex: Int,
+    model: EditorModel,
+    documentID: UUID
+  ) -> EditorInlineCompletionMatch? {
+    let units = paragraph.content.text
+    let terminatorUnits = trigger.terminatorUTF16
+    let codeSpans =
+      trigger.allowsInsideCode
+      ? [] : paragraph.content.spans.filter { $0.style == .code }
+    var openStart: Int?
+    var cursor = segmentStart
+    while cursor < caretOffset {
+      if openStart != nil {
+        if cursor + terminatorUnits.count <= caretOffset,
+          matchesPrefix(terminatorUnits, in: units, at: cursor),
+          !overlapsCodeSpan(cursor..<(cursor + terminatorUnits.count), in: codeSpans)
+        {
+          openStart = nil
+          cursor += terminatorUnits.count
+          continue
+        }
+        if !trigger.allowsWhitespaceInQuery, isWhitespaceUnit(units[cursor]) {
+          openStart = nil
+        }
+        cursor += 1
+        continue
       }
-      return span.range.lowerBound < caretOffset && caretOffset <= span.range.upperBound
+      if cursor + prefixUnits.count <= caretOffset,
+        matchesPrefix(prefixUnits, in: units, at: cursor),
+        !overlapsCodeSpan(cursor..<(cursor + prefixUnits.count), in: codeSpans),
+        isValidTriggerStart(
+          trigger: trigger, candidateStart: cursor, segmentStart: segmentStart, units: units)
+      {
+        openStart = cursor
+        cursor += prefixUnits.count
+        continue
+      }
+      cursor += 1
     }
+    guard let candidateStart = openStart, candidateStart >= earliestStart else { return nil }
+    return makeMatchIfValid(
+      trigger: trigger,
+      prefixUnits: prefixUnits,
+      candidateStart: candidateStart,
+      segmentStart: segmentStart,
+      caretOffset: caretOffset,
+      isBlockCodeContext: isBlockCodeContext,
+      paragraph: paragraph,
+      paragraphIndex: paragraphIndex,
+      model: model,
+      documentID: documentID
+    )
   }
 
-  private static func isValidMatch(
+  private static func hasDelimiterOverlap(prefix: [UInt16], terminator: [UInt16]) -> Bool {
+    guard !prefix.isEmpty, !terminator.isEmpty else { return false }
+    if prefix == terminator { return true }
+    if containsSequence(prefix, in: terminator[...]) { return true }
+    return containsSequence(terminator, in: prefix[...])
+  }
+
+  private static func isValidTriggerStart(
     trigger: EditorInlineTrigger,
     candidateStart: Int,
     segmentStart: Int,
-    units: [UInt16],
-    queryUnits: ArraySlice<UInt16>
+    units: [UInt16]
   ) -> Bool {
     if candidateStart > 0, candidateStart < units.count,
       UTF16.isTrailSurrogate(units[candidateStart])
@@ -244,10 +310,59 @@ public enum EditorInlineCompletionOperations {
     if trigger.requiresLeadingBoundary, candidateStart > segmentStart {
       guard isLeadingBoundaryUnit(units[candidateStart - 1]) else { return false }
     }
+    return true
+  }
+
+  private static func overlapsCodeSpan(_ range: Range<Int>, in codeSpans: [InlineSpan]) -> Bool {
+    codeSpans.contains { $0.range.overlaps(range) }
+  }
+
+  private static func hasInlineCodeContext(
+    in content: LineContent,
+    range: Range<Int>,
+    activeStyles: Set<InlineStyle>
+  ) -> Bool {
+    if activeStyles.contains(.code) {
+      return true
+    }
+    return content.spans.contains { span in
+      span.style == .code && span.range.overlaps(range)
+    }
+  }
+
+  private static func isValidMatch(
+    trigger: EditorInlineTrigger,
+    candidateStart: Int,
+    segmentStart: Int,
+    units: [UInt16],
+    queryUnits: ArraySlice<UInt16>
+  ) -> Bool {
+    guard
+      isValidTriggerStart(
+        trigger: trigger, candidateStart: candidateStart, segmentStart: segmentStart, units: units)
+    else { return false }
     if !trigger.allowsWhitespaceInQuery, queryUnits.contains(where: isWhitespaceUnit) {
       return false
     }
+    if containsSequence(trigger.terminatorUTF16, in: queryUnits) {
+      return false
+    }
     return true
+  }
+
+  private static func containsSequence(
+    _ sequence: [UInt16],
+    in units: ArraySlice<UInt16>
+  ) -> Bool {
+    guard !sequence.isEmpty, units.count >= sequence.count else { return false }
+    var start = units.startIndex
+    while start + sequence.count <= units.endIndex {
+      if units[start..<(start + sequence.count)].elementsEqual(sequence) {
+        return true
+      }
+      start += 1
+    }
+    return false
   }
 
   private static func matchesPrefix(

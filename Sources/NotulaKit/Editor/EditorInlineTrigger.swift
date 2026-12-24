@@ -22,7 +22,8 @@ public struct EditorInlineTrigger: Hashable, Sendable {
     requiresLineStart: false,
     requiresLeadingBoundary: false,
     allowsWhitespaceInQuery: true,
-    allowsInsideCode: false
+    allowsInsideCode: false,
+    terminator: "]]"
   )
 
   public static let tag = Self(
@@ -39,7 +40,9 @@ public struct EditorInlineTrigger: Hashable, Sendable {
   public let allowsWhitespaceInQuery: Bool
   public let allowsInsideCode: Bool
   public let maxQueryLength: Int
+  public let terminator: String?
   package let prefixUTF16: [UInt16]
+  package let terminatorUTF16: [UInt16]
 
   // MARK: - Initialization
 
@@ -49,7 +52,8 @@ public struct EditorInlineTrigger: Hashable, Sendable {
     requiresLeadingBoundary: Bool = true,
     allowsWhitespaceInQuery: Bool = false,
     allowsInsideCode: Bool = false,
-    maxQueryLength: Int = 64
+    maxQueryLength: Int = 64,
+    terminator: String? = nil
   ) {
     self.prefix = prefix
     self.requiresLineStart = requiresLineStart
@@ -57,6 +61,8 @@ public struct EditorInlineTrigger: Hashable, Sendable {
     self.allowsWhitespaceInQuery = allowsWhitespaceInQuery
     self.allowsInsideCode = allowsInsideCode
     self.maxQueryLength = max(0, maxQueryLength)
+    self.terminator = terminator.flatMap { $0.isEmpty ? nil : $0 }
     prefixUTF16 = Array(prefix.utf16)
+    terminatorUTF16 = Array((self.terminator ?? "").utf16)
   }
 }
