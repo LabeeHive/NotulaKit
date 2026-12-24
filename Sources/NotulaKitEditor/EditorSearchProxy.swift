@@ -41,6 +41,8 @@ public struct EditorSearchProxy {
     guard let host = session.activeHost(), let searchSession = session.currentSearchSession() else {
       return nil
     }
+    guard !searchSession.matches.isEmpty else { return nil }
+    discardMarkedTextIfNeeded(for: host)
     let match = searchSession.next()
     if let match {
       expandCollapsedSections(for: [match], visibleRect: host.visibleRect)
@@ -58,6 +60,8 @@ public struct EditorSearchProxy {
     guard let host = session.activeHost(), let searchSession = session.currentSearchSession() else {
       return nil
     }
+    guard !searchSession.matches.isEmpty else { return nil }
+    discardMarkedTextIfNeeded(for: host)
     let match = searchSession.previous()
     if let match {
       expandCollapsedSections(for: [match], visibleRect: host.visibleRect)
@@ -75,6 +79,8 @@ public struct EditorSearchProxy {
     guard let host = session.activeHost(), let searchSession = session.currentSearchSession() else {
       return nil
     }
+    guard searchSession.matches.indices.contains(index) else { return nil }
+    discardMarkedTextIfNeeded(for: host)
     let match = searchSession.selectMatch(at: index)
     if let match {
       expandCollapsedSections(for: [match], visibleRect: host.visibleRect)
@@ -155,5 +161,13 @@ public struct EditorSearchProxy {
       }
     }
     outline.expandSections(containing: paragraphs, visibleRect: visibleRect)
+  }
+
+  private func discardMarkedTextIfNeeded(for host: any EditorHostProtocol) {
+    if let platformHost = host as? PlatformEditorHost {
+      platformHost.discardMarkedTextIfNeeded()
+    } else if host.model?.marked != nil {
+      host.model?.cancelComposition()
+    }
   }
 }

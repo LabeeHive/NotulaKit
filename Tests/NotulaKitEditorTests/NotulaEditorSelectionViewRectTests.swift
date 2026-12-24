@@ -113,7 +113,7 @@ private final class StubSelectionViewRectHost: EditorHostProtocol {
 
 @MainActor
 struct NotulaEditorSelectionViewRectTests {
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-000000000455")!
+  private static let documentID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0x55))
 
   @Test func session_MixedSelection_ExposesPartialStylesActiveStylesAndViewRects() {
     // Arrange
@@ -137,7 +137,7 @@ struct NotulaEditorSelectionViewRectTests {
     #expect(snapshot?.caretViewRect == snapshot?.caretRect)
   }
 
-  @Test func session_ViewRectForDocumentRect_ConvertsSelectionCodeBlockAndMathRects() {
+  @Test func session_ViewRectForDocumentRect_ConvertsSelectionCodeBlockAndMathRects() throws {
     // Arrange
     let markdown = """
       数式 $x^2 + y^2$ のテスト
@@ -174,23 +174,19 @@ struct NotulaEditorSelectionViewRectTests {
     #expect(selectionDocRect != nil)
     #expect(selectionViewViaSession == session.selection?.selectionViewRect)
     #expect(selectionViewViaViewport == session.selection?.selectionViewRect)
-    if let codeBlock, let codeBlockViewRect {
-      #expect(
-        abs(codeBlockViewRect.minY - (codeBlock.rect.minY - 40) * 1.5) < 0.01
-      )
-      #expect(abs(codeBlockViewRect.height - codeBlock.rect.height * 1.5) < 0.01)
-    } else {
-      Issue.record("Expected code block and converted view rect")
-    }
-    if let mathTarget, let mathViewRect {
-      #expect(abs(mathViewRect.minX - (mathTarget.rect.minX - 10) * 1.5) < 0.01)
-      #expect(abs(mathViewRect.minY - (mathTarget.rect.minY - 40) * 1.5) < 0.01)
-    } else {
-      Issue.record("Expected math target and converted view rect")
-    }
+    let requiredCodeBlock = try #require(codeBlock)
+    let requiredCodeBlockViewRect = try #require(codeBlockViewRect)
+    #expect(
+      abs(requiredCodeBlockViewRect.minY - (requiredCodeBlock.rect.minY - 40) * 1.5) < 0.01
+    )
+    #expect(abs(requiredCodeBlockViewRect.height - requiredCodeBlock.rect.height * 1.5) < 0.01)
+    let requiredMathTarget = try #require(mathTarget)
+    let requiredMathViewRect = try #require(mathViewRect)
+    #expect(abs(requiredMathViewRect.minX - (requiredMathTarget.rect.minX - 10) * 1.5) < 0.01)
+    #expect(abs(requiredMathViewRect.minY - (requiredMathTarget.rect.minY - 40) * 1.5) < 0.01)
   }
 
-  @Test func session_ScrollAndResize_UpdatesSelectionViewRectAccurately() {
+  @Test func session_ScrollAndResize_UpdatesSelectionViewRectAccurately() throws {
     // Arrange
     let longLine = String(repeating: "あいうえおかきくけこ", count: 8)
     let session = NotulaEditorSession(documentID: Self.documentID)
@@ -213,25 +209,23 @@ struct NotulaEditorSelectionViewRectTests {
     let resizedViewRect = session.selection?.selectionViewRect
 
     // Assert
-    if let initialViewRect, let scrolledViewRect, let scrolledCaretViewRect,
-      let initialDocRect = host.layout?.selectionRects(
+    let requiredInitialViewRect = try #require(initialViewRect)
+    let requiredScrolledViewRect = try #require(scrolledViewRect)
+    let requiredScrolledCaretViewRect = try #require(scrolledCaretViewRect)
+    let initialDocRect = try #require(
+      host.layout?.selectionRects(
         from: TextPosition(paragraph: 1, offset: 0),
         to: TextPosition(paragraph: 1, offset: 6),
         model: host.underlyingModel
-      ).reduce(CGRect.null, { $0.union($1) })
-    {
-      #expect(abs(scrolledViewRect.minY - (initialViewRect.minY - 50)) < 0.01)
-      #expect(scrolledCaretViewRect.minY < (session.selection?.caretRect.minY ?? 0))
-      #expect(resizedDocRect != nil)
-      #expect(resizedViewRect != nil)
-      if let resizedDocRect, let resizedViewRect {
-        #expect(abs(resizedViewRect.minY - (resizedDocRect.minY - 50)) < 0.01)
-        #expect(resizedDocRect.minY > initialViewRect.minY)
-        #expect(abs(initialDocRect.minY - resizedDocRect.minY) < 0.01)
-      }
-    } else {
-      Issue.record("Expected non-nil selection view rects")
-    }
+      ).reduce(CGRect.null) { $0.union($1) }
+    )
+    #expect(abs(requiredScrolledViewRect.minY - (requiredInitialViewRect.minY - 50)) < 0.01)
+    #expect(requiredScrolledCaretViewRect.minY < (session.selection?.caretRect.minY ?? 0))
+    let requiredResizedDocRect = try #require(resizedDocRect)
+    let requiredResizedViewRect = try #require(resizedViewRect)
+    #expect(abs(requiredResizedViewRect.minY - (requiredResizedDocRect.minY - 50)) < 0.01)
+    #expect(requiredResizedDocRect.minY > requiredInitialViewRect.minY)
+    #expect(abs(initialDocRect.minY - requiredResizedDocRect.minY) < 0.01)
   }
 
   @Test func session_IMEComposingAndClearingSelection_ResetsViewRectAndPartialStyles() {
@@ -282,7 +276,7 @@ struct NotulaEditorSelectionViewRectTests {
   }
 
   #if os(macOS)
-    @Test func appKitHost_ScrollMagnificationAndResize_UpdatesSessionViewRects() {
+    @Test func appKitHost_ScrollMagnificationAndResize_UpdatesSessionViewRects() throws {
       // Arrange
       let lines = (0..<24).map { "行\($0): **太字**と通常テキストのサンプル文章" }.joined(separator: "\n")
       let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: 180))
@@ -323,21 +317,15 @@ struct NotulaEditorSelectionViewRectTests {
 
       // Assert
       #expect(session.selection?.partialStyles == [.bold])
-      #expect(initialDocRect != nil)
-      #expect(initialViewRect != nil)
-      #expect(scrolledViewRect != nil)
-      #expect(magnifiedViewRect != nil)
-      #expect(resizedDocRect != nil)
-      #expect(resizedViewRect != nil)
-      if let initialViewRect, let scrolledViewRect {
-        #expect(scrolledViewRect.minY < initialViewRect.minY)
-      }
-      if let initialDocRect, let magnifiedViewRect {
-        #expect(abs(magnifiedViewRect.width - initialDocRect.width * 1.5) < 1.0)
-      }
-      if let resizedDocRect, let resizedViewRect {
-        #expect(resizedViewRect == session.viewRect(forDocumentRect: resizedDocRect))
-      }
+      let requiredInitialDocRect = try #require(initialDocRect)
+      let requiredInitialViewRect = try #require(initialViewRect)
+      let requiredScrolledViewRect = try #require(scrolledViewRect)
+      let requiredMagnifiedViewRect = try #require(magnifiedViewRect)
+      let requiredResizedDocRect = try #require(resizedDocRect)
+      let requiredResizedViewRect = try #require(resizedViewRect)
+      #expect(requiredScrolledViewRect.minY < requiredInitialViewRect.minY)
+      #expect(abs(requiredMagnifiedViewRect.width - requiredInitialDocRect.width * 1.5) < 1.0)
+      #expect(requiredResizedViewRect == session.viewRect(forDocumentRect: requiredResizedDocRect))
     }
   #endif
 }

@@ -7,8 +7,10 @@ import Testing
 struct EditorTablePasteTests {
   // MARK: - Properties
 
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-000000000301")!
-  private static let otherDocumentID = UUID(uuidString: "00000000-0000-0000-0000-000000000302")!
+  private static let documentID = UUID(
+    uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x01))
+  private static let otherDocumentID = UUID(
+    uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x02))
 
   // MARK: - Tests
 

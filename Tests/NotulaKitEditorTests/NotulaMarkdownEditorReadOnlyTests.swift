@@ -35,101 +35,100 @@
 
   @MainActor
   struct NotulaMarkdownEditorReadOnlyTests {
-    private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000401")!
+    private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0x01))
 
     @Test
-    func editor_ReadOnlyMode_BlocksAllInputMethodsWhileAllowingSelectionCopyAndExternalUpdates() {
+    func editor_ReadOnlyMode_BlocksAllInputMethodsWhileAllowingSelectionCopyAndExternalUpdates()
+      throws
+    {
       // Arrange
       let initial = "- [ ] Task item\nHello world"
       let state = ReadOnlyHostState(markdown: initial, isReadOnly: true, documentID: Self.docID)
       let host = mount(ReadOnlyHostView(state: state))
       defer { host.window.orderOut(nil) }
-      let editorView = findEditorView(in: host.hosting)
-      let textClient = editorView as? NSTextInputClient
-      let validator = editorView as? NSUserInterfaceValidations
-      if let editorView {
-        host.window.makeFirstResponder(editorView)
-      }
+      let editorView = try #require(findEditorView(in: host.hosting))
+      let textClient = try #require(editorView as? NSTextInputClient)
+      let validator = try #require(editorView as? NSUserInterfaceValidations)
+      host.window.makeFirstResponder(editorView)
 
       // Act
       let initialReadOnlyFlag = state.session.selection?.isReadOnly
       let duplicateOutcome = state.session.blocks.duplicate()
-      if let keyEvent = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: [],
-        timestamp: 0,
-        windowNumber: host.window.windowNumber,
-        context: nil,
-        characters: "a",
-        charactersIgnoringModifiers: "a",
-        isARepeat: false,
-        keyCode: 0
-      ) {
-        editorView?.keyDown(with: keyEvent)
-      }
-      textClient?.insertText("XYZ", replacementRange: NSRange(location: NSNotFound, length: 0))
-      textClient?.setMarkedText(
+      let keyEvent = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown,
+          location: .zero,
+          modifierFlags: [],
+          timestamp: 0,
+          windowNumber: host.window.windowNumber,
+          context: nil,
+          characters: "a",
+          charactersIgnoringModifiers: "a",
+          isARepeat: false,
+          keyCode: 0
+        )
+      )
+      editorView.keyDown(with: keyEvent)
+      textClient.insertText("XYZ", replacementRange: NSRange(location: NSNotFound, length: 0))
+      textClient.setMarkedText(
         "かな",
         selectedRange: NSRange(location: 0, length: 2),
         replacementRange: NSRange(location: NSNotFound, length: 0)
       )
-      textClient?.unmarkText()
-      editorView?.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
-      editorView?.doCommand(by: #selector(NSResponder.insertNewline(_:)))
-      editorView?.doCommand(by: #selector(NSResponder.insertTab(_:)))
-      editorView?.selectAll(nil)
+      textClient.unmarkText()
+      editorView.doCommand(by: #selector(NSResponder.deleteBackward(_:)))
+      editorView.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+      editorView.doCommand(by: #selector(NSResponder.insertTab(_:)))
+      editorView.selectAll(nil)
       let selectionAfterSelectAll = state.session.selection?.hasSelection ?? false
-      let selectedPlainText = editorView?.accessibilitySelectedText()
-      let canCopy = validator?.validateUserInterfaceItem(
+      let selectedPlainText = editorView.accessibilitySelectedText()
+      let canCopy = validator.validateUserInterfaceItem(
         NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
-      let canCut = validator?.validateUserInterfaceItem(
+      let canCut = validator.validateUserInterfaceItem(
         NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
-      let canPaste = validator?.validateUserInterfaceItem(
+      let canPaste = validator.validateUserInterfaceItem(
         NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
-      if let boldEvent = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: .command,
-        timestamp: 0,
-        windowNumber: host.window.windowNumber,
-        context: nil,
-        characters: "b",
-        charactersIgnoringModifiers: "b",
-        isARepeat: false,
-        keyCode: 11
-      ) {
-        _ = editorView?.performKeyEquivalent(with: boldEvent)
-      }
-      editorView?.perform(#selector(NSText.cut(_:)), with: nil)
-      editorView?.perform(#selector(NSText.paste(_:)), with: nil)
-      editorView?.perform(#selector(NSText.copy(_:)), with: nil)
-      editorView?.setAccessibilitySelectedText("HACK")
+      let boldEvent = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown,
+          location: .zero,
+          modifierFlags: .command,
+          timestamp: 0,
+          windowNumber: host.window.windowNumber,
+          context: nil,
+          characters: "b",
+          charactersIgnoringModifiers: "b",
+          isARepeat: false,
+          keyCode: 11
+        )
+      )
+      _ = editorView.performKeyEquivalent(with: boldEvent)
+      editorView.perform(#selector(NSText.cut(_:)), with: nil)
+      editorView.perform(#selector(NSText.paste(_:)), with: nil)
+      editorView.perform(#selector(NSText.copy(_:)), with: nil)
+      editorView.setAccessibilitySelectedText("HACK")
       let markdownAfterBlockedEdits = state.markdown
 
-      let menuItems: [Selector?]
-      if let mouseEvent = NSEvent.mouseEvent(
-        with: .rightMouseDown,
-        location: NSPoint(x: 20, y: 20),
-        modifierFlags: [],
-        timestamp: 0,
-        windowNumber: host.window.windowNumber,
-        context: nil,
-        eventNumber: 0,
-        clickCount: 1,
-        pressure: 1
-      ) {
-        menuItems = editorView?.menu(for: mouseEvent)?.items.map(\.action) ?? []
-      } else {
-        menuItems = []
-      }
+      let mouseEvent = try #require(
+        NSEvent.mouseEvent(
+          with: .rightMouseDown,
+          location: NSPoint(x: 20, y: 20),
+          modifierFlags: [],
+          timestamp: 0,
+          windowNumber: host.window.windowNumber,
+          context: nil,
+          eventNumber: 0,
+          clickCount: 1,
+          pressure: 1
+        )
+      )
+      let menuItems = editorView.menu(for: mouseEvent)?.items.map(\.action) ?? []
 
       state.markdown = "Updated externally"
       pump(host.hosting)
       let externalMatches = state.session.search.search("Updated externally").count
 
       // Assert
-      #expect(editorView != nil)
       #expect(initialReadOnlyFlag == true)
       #expect(duplicateOutcome == .rejected(.readOnly))
       #expect(selectionAfterSelectAll)
@@ -144,37 +143,35 @@
       #expect(externalMatches == 1)
     }
 
-    @Test func editor_TogglingReadOnly_UpdatesSnapshotMenuAndEditabilityImmediately() {
+    @Test func editor_TogglingReadOnly_UpdatesSnapshotMenuAndEditabilityImmediately() throws {
       // Arrange
       let state = ReadOnlyHostState(markdown: "Alpha", isReadOnly: true, documentID: Self.docID)
       let host = mount(ReadOnlyHostView(state: state))
       defer { host.window.orderOut(nil) }
-      let editorView = findEditorView(in: host.hosting)
-      let textClient = editorView as? NSTextInputClient
-      let validator = editorView as? NSUserInterfaceValidations
-      if let editorView {
-        host.window.makeFirstResponder(editorView)
-      }
+      let editorView = try #require(findEditorView(in: host.hosting))
+      let textClient = try #require(editorView as? NSTextInputClient)
+      let validator = try #require(editorView as? NSUserInterfaceValidations)
+      host.window.makeFirstResponder(editorView)
 
       // Act
-      textClient?.insertText("BLOCKED", replacementRange: NSRange(location: NSNotFound, length: 0))
+      textClient.insertText("BLOCKED", replacementRange: NSRange(location: NSNotFound, length: 0))
       let markdownWhileReadOnly = state.markdown
       let snapshotWhileReadOnly = state.session.selection?.isReadOnly
 
       state.isReadOnly = false
       pump(host.hosting)
       let snapshotAfterUnlock = state.session.selection?.isReadOnly
-      textClient?.insertText("OK-", replacementRange: NSRange(location: NSNotFound, length: 0))
+      textClient.insertText("OK-", replacementRange: NSRange(location: NSNotFound, length: 0))
       let markdownAfterUnlock = state.markdown
-      let canUndoWhileEditable = validator?.validateUserInterfaceItem(
+      let canUndoWhileEditable = validator.validateUserInterfaceItem(
         NSMenuItem(title: "Undo", action: NSSelectorFromString("undo:"), keyEquivalent: "z"))
 
       state.isReadOnly = true
       pump(host.hosting)
       let snapshotAfterRelock = state.session.selection?.isReadOnly
-      let canUndoAfterRelock = validator?.validateUserInterfaceItem(
+      let canUndoAfterRelock = validator.validateUserInterfaceItem(
         NSMenuItem(title: "Undo", action: NSSelectorFromString("undo:"), keyEquivalent: "z"))
-      textClient?.insertText("BLOCKED2", replacementRange: NSRange(location: NSNotFound, length: 0))
+      textClient.insertText("BLOCKED2", replacementRange: NSRange(location: NSNotFound, length: 0))
       let markdownAfterRelock = state.markdown
 
       // Assert

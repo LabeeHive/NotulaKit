@@ -2,7 +2,7 @@ import AppKit
 import NotulaKit
 
 @MainActor
-final class TextCheckingClient: NSObject, @preconcurrency NSTextCheckingClient {
+final class TextCheckingClient: NSObject, @MainActor NSTextCheckingClient {
   unowned let view: NoteTextView
 
   @objc var spellCheckingType: NSTextInputTraitType {

@@ -142,7 +142,8 @@ public struct EditorBlockProxy {
       collapsed, at: index, in: model.document, viewportTop: host.visibleRect.minY)
     let didEvacuate =
       collapsed
-      && evacuateCaretFromCollapsedCallout(headerIndex: index, in: model, layout: layout)
+      && evacuateCaretFromCollapsedCallout(
+        headerIndex: index, in: model, layout: layout, host: host)
     let isNowCollapsed = layout.isCalloutCollapsed(at: index, in: model.document)
     if didEvacuate || delta != 0 || isNowCollapsed != wasCollapsed {
       host.notifySelectionChange()
@@ -178,7 +179,7 @@ public struct EditorBlockProxy {
   // MARK: - Private methods
 
   private func evacuateCaretFromCollapsedCallout(
-    headerIndex: Int, in model: EditorModel, layout: NoteLayout
+    headerIndex: Int, in model: EditorModel, layout: NoteLayout, host: any EditorHostProtocol
   ) -> Bool {
     let paragraphs = model.document.paragraphs
     guard !paragraphs.isEmpty else { return false }
@@ -194,7 +195,11 @@ public struct EditorBlockProxy {
       } ?? false
     guard isCaretHidden || isAnchorHidden else { return false }
     if model.marked != nil {
-      model.cancelComposition()
+      if let platformHost = host as? PlatformEditorHost {
+        platformHost.discardMarkedTextIfNeeded()
+      } else {
+        model.cancelComposition()
+      }
     }
     if headerIndex >= 0, headerIndex < paragraphs.count,
       !layout.isCollapsed(paragraphID: paragraphs[headerIndex].id)

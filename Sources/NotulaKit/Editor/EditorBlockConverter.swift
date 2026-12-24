@@ -55,6 +55,9 @@ public enum EditorBlockConverter {
     let paragraphIndex = model.caret.paragraph
     let paragraph = model.document.paragraphs[paragraphIndex]
     let content = paragraph.content
+    if content.isAutomaticFormattingDisabled {
+      return .rejected(.unsupportedContext)
+    }
 
     if let range {
       guard range.lowerBound >= 0, range.upperBound <= content.length else {
@@ -105,12 +108,9 @@ public enum EditorBlockConverter {
         caretOffset: baseOffset, in: model)
 
     case .quote:
-      let nextKind = block.kind.isList ? block.kind : .paragraph
-      let nextDepth = block.kind.isList ? block.depth : 0
-      let nextBlock = BlockStyle(kind: nextKind, depth: nextDepth, quote: block.quote + 1)
-      return applySingleParagraph(
-        id: paragraph.id, content: remaining.withBlock(nextBlock), original: content,
-        caretOffset: baseOffset, in: model)
+      return convertToQuote(
+        paragraphIndex: paragraphIndex, paragraph: paragraph, remaining: remaining,
+        baseOffset: baseOffset, in: model)
 
     case .codeBlock(let language):
       let trimmed = language.trimmingCharacters(in: .whitespaces)
@@ -124,8 +124,8 @@ public enum EditorBlockConverter {
     case .table(let columns):
       guard columns >= 1 else { return .rejected(.invalidRange) }
       return convertToTable(
-        columns: columns, paragraph: paragraph, remaining: remaining, baseOffset: baseOffset,
-        in: model)
+        columns: columns, paragraphIndex: paragraphIndex, paragraph: paragraph,
+        remaining: remaining, baseOffset: baseOffset, in: model)
 
     case .alert(let kind):
       return convertToAlert(
@@ -149,7 +149,9 @@ public enum EditorBlockConverter {
     if let selection = model.selection, selection.start.paragraph != selection.end.paragraph {
       return false
     }
-    let kind = model.currentParagraph.content.block.kind
+    let content = model.currentParagraph.content
+    guard !content.isAutomaticFormattingDisabled else { return false }
+    let kind = content.block.kind
     switch kind {
     case .code, .fence, .tableHeader, .tableDelimiter, .tableRow, .attachment, .alert:
       return false
@@ -185,11 +187,8 @@ public enum EditorBlockConverter {
     var cursor = line.startIndex
     while cursor < line.endIndex {
       let char = line[cursor]
-      if char == " " || char == "\t" || char == ">" {
-        cursor = line.index(after: cursor)
-      } else {
-        break
-      }
+      guard char == " " || char == "\t" || char == ">" else { break }
+      cursor = line.index(after: cursor)
     }
     return String(line[cursor...])
   }
@@ -223,6 +222,9 @@ public enum EditorBlockConverter {
     let paragraphIndex = model.caret.paragraph
     let paragraph = model.document.paragraphs[paragraphIndex]
     let content = paragraph.content
+    if content.isAutomaticFormattingDisabled {
+      return .rejected(.unsupportedContext)
+    }
 
     if let range {
       guard range.lowerBound >= 0, range.upperBound <= content.length else {
@@ -264,14 +266,14 @@ public enum EditorBlockConverter {
       if block == .paragraph && !hasConsumed {
         return .rejected(.noChange)
       }
-      return applySingleParagraph(
-        id: paragraph.id, content: remaining.withBlock(.paragraph), original: content,
-        caretOffset: baseOffset, in: model)
+      return applySingleParagraphToPlain(
+        paragraphIndex: paragraphIndex, id: paragraph.id, content: remaining.withBlock(.paragraph),
+        original: content, caretOffset: baseOffset, in: model)
 
     case .heading, .bullet, .ordered, .rule:
-      return applySingleParagraph(
-        id: paragraph.id, content: remaining.withBlock(.paragraph), original: content,
-        caretOffset: baseOffset, in: model)
+      return applySingleParagraphToPlain(
+        paragraphIndex: paragraphIndex, id: paragraph.id, content: remaining.withBlock(.paragraph),
+        original: content, caretOffset: baseOffset, in: model)
 
     case .alert:
       return .rejected(.unsupportedContext)
@@ -313,14 +315,48 @@ public enum EditorBlockConverter {
     }
 
     var operations: [Operation] = [.removeParagraphs(ids: [headerParagraph.id])]
+    var updatedFirstBody: LineContent?
+    var updatedLastBody: LineContent?
     for index in (alertIndex + 1)...endParagraph {
       let bodyParagraph = paragraphs[index]
       let base = index == paragraphIndex && hasConsumed ? remaining : bodyParagraph.content
-      var updated = base.withBlock(.paragraph)
+      let nextBlock = BlockStyle(
+        kind: base.block.kind,
+        depth: base.block.depth,
+        quote: max(0, base.block.quote - 1),
+        hardBreak: base.block.hardBreak,
+        isListContinuation: base.block.isListContinuation)
+      var updated = base.withBlock(nextBlock)
       if index == alertIndex + 1, alertIndex == 0, headerParagraph.content.hasLeadingBOM {
         updated.hasLeadingBOM = true
       }
+      if index == alertIndex + 1 {
+        updatedFirstBody = updated
+      }
+      if index == endParagraph {
+        updatedLastBody = updated
+      }
       operations.append(.setContent(id: bodyParagraph.id, content: updated))
+    }
+
+    if alertIndex > 0, let updatedFirstBody,
+      EditorBlockBoundary.needsBlockSeparator(
+        between: paragraphs[alertIndex - 1].content, and: updatedFirstBody)
+    {
+      operations.append(
+        .insertParagraphs(
+          afterID: paragraphs[alertIndex - 1].id,
+          items: [ParagraphItem(id: model.document.allocateID(), content: LineContent())]))
+    }
+
+    if endParagraph + 1 < paragraphs.count, let updatedLastBody,
+      EditorBlockBoundary.needsBlockSeparator(
+        between: updatedLastBody, and: paragraphs[endParagraph + 1].content)
+    {
+      operations.append(
+        .insertParagraphs(
+          afterID: paragraphs[endParagraph].id,
+          items: [ParagraphItem(id: model.document.allocateID(), content: LineContent())]))
     }
 
     let caretAfter: ModelPosition
@@ -341,16 +377,15 @@ public enum EditorBlockConverter {
     in model: EditorModel
   ) -> EditorCommandOutcome {
     let paragraphs = model.document.paragraphs
-    guard let range = fenceRange(containing: paragraphIndex, in: paragraphs) else {
+    guard let range = EditorBlockBoundary.fenceRange(containing: paragraphIndex, in: paragraphs)
+    else {
       let current = paragraphs[paragraphIndex]
       var replacement = LineContent(text: remaining.text, block: .paragraph)
       replacement.hasLeadingBOM = current.content.hasLeadingBOM
       replacement.originalLineEnding = current.content.originalLineEnding
-      return model.run(
-        [.setContent(id: current.id, content: replacement)],
-        origin: .command,
-        caretAfter: ModelPosition(id: current.id, offset: baseOffset)
-      ) != nil ? .applied : .rejected(.noChange)
+      return applySingleParagraphToPlain(
+        paragraphIndex: paragraphIndex, id: current.id, content: replacement,
+        original: current.content, caretOffset: baseOffset, in: model)
     }
 
     let opening = paragraphs[range.lowerBound]
@@ -380,6 +415,7 @@ public enum EditorBlockConverter {
     }
 
     var operations: [Operation] = []
+    var firstBodyContent: LineContent?
     for index in bodyLower...bodyUpper {
       let bodyParagraph = paragraphs[index]
       let text =
@@ -393,12 +429,24 @@ public enum EditorBlockConverter {
       } else {
         updated.originalLineEnding = bodyParagraph.content.originalLineEnding
       }
+      if index == bodyLower {
+        firstBodyContent = updated
+      }
       operations.append(.setContent(id: bodyParagraph.id, content: updated))
     }
     if hasClosingFence {
       operations.append(.removeParagraphs(ids: [paragraphs[range.upperBound].id]))
     }
     operations.append(.removeParagraphs(ids: [opening.id]))
+    if range.lowerBound > 0, let firstBodyContent,
+      EditorBlockBoundary.needsBlockSeparator(
+        between: paragraphs[range.lowerBound - 1].content, and: firstBodyContent)
+    {
+      operations.append(
+        .insertParagraphs(
+          afterID: paragraphs[range.lowerBound - 1].id,
+          items: [ParagraphItem(id: model.document.allocateID(), content: LineContent())]))
+    }
 
     let caretAfter: ModelPosition
     if paragraphIndex == range.lowerBound {
@@ -413,34 +461,33 @@ public enum EditorBlockConverter {
       ? .applied : .rejected(.noChange)
   }
 
-  private static func fenceRange(
-    containing index: Int,
-    in paragraphs: [Paragraph]
-  ) -> ClosedRange<Int>? {
-    var opener: (index: Int, content: LineContent)?
-    for current in 0..<paragraphs.count {
-      let content = paragraphs[current].content
-      if let active = opener, StructureRules.leavesContainer(content, openedBy: active.content) {
-        if active.index <= index && index <= current - 1 {
-          return active.index...(current - 1)
-        }
-        opener = nil
-      }
-      if isFence(content.block.kind) {
-        if let active = opener {
-          if active.index <= index && index <= current {
-            return active.index...current
-          }
-          opener = nil
-        } else {
-          opener = (current, content)
-        }
-      }
+  private static func applySingleParagraphToPlain(
+    paragraphIndex: Int,
+    id: Int,
+    content updated: LineContent,
+    original: LineContent,
+    caretOffset: Int,
+    in model: EditorModel
+  ) -> EditorCommandOutcome {
+    if updated == original && updated.hasSameOriginal(as: original) {
+      return .rejected(.noChange)
     }
-    if let active = opener, active.index <= index {
-      return active.index...(paragraphs.count - 1)
+    let paragraphs = model.document.paragraphs
+    var operations: [Operation] = [.setContent(id: id, content: updated)]
+    if paragraphIndex > 0,
+      EditorBlockBoundary.needsBlockSeparator(
+        between: paragraphs[paragraphIndex - 1].content, and: updated)
+    {
+      operations.append(
+        .insertParagraphs(
+          afterID: paragraphs[paragraphIndex - 1].id,
+          items: [ParagraphItem(id: model.document.allocateID(), content: LineContent())]))
     }
-    return nil
+    return model.run(
+      operations,
+      origin: .command,
+      caretAfter: ModelPosition(id: id, offset: caretOffset)
+    ) != nil ? .applied : .rejected(.noChange)
   }
 
   private static func isFence(_ kind: BlockKind) -> Bool {
@@ -486,6 +533,7 @@ public enum EditorBlockConverter {
 
   private static func convertToTable(
     columns: Int,
+    paragraphIndex: Int,
     paragraph: Paragraph,
     remaining: LineContent,
     baseOffset: Int,
@@ -513,17 +561,74 @@ public enum EditorBlockConverter {
       block: BlockStyle(kind: .tableRow, quote: quote))
     row.originalLineEnding = paragraph.content.originalLineEnding
 
+    let paragraphs = model.document.paragraphs
     let delimiterID = model.document.allocateID()
     let rowID = model.document.allocateID()
-    let operations: [Operation] = [
-      .setContent(id: paragraph.id, content: header),
-      .insertParagraphs(
-        afterID: paragraph.id,
-        items: [
-          ParagraphItem(id: delimiterID, content: delimiter),
-          ParagraphItem(id: rowID, content: row),
-        ]),
+    var insertedItems: [ParagraphItem] = [
+      ParagraphItem(id: delimiterID, content: delimiter),
+      ParagraphItem(id: rowID, content: row),
     ]
+    if paragraphIndex + 1 < paragraphs.count {
+      let nextContent = paragraphs[paragraphIndex + 1].content
+      if nextContent.block.quote == quote,
+        nextContent.block.kind.isTable || nextContent.block.kind.isAttachment
+          || (nextContent.block.kind == .paragraph
+            && !EditorBlockBoundary.isWhitespaceOnlyBlankLine(nextContent, quote: quote))
+      {
+        insertedItems.append(
+          ParagraphItem(
+            id: model.document.allocateID(),
+            content: LineContent(block: BlockStyle(kind: .paragraph, quote: quote))))
+      }
+    }
+
+    var operations: [Operation] = [
+      .setContent(id: paragraph.id, content: header),
+      .insertParagraphs(afterID: paragraph.id, items: insertedItems),
+    ]
+    if paragraphIndex > 0 {
+      let prevContent = paragraphs[paragraphIndex - 1].content
+      if prevContent.block.kind.isTable, prevContent.block.quote == quote {
+        operations.append(
+          .insertParagraphs(
+            afterID: paragraphs[paragraphIndex - 1].id,
+            items: [
+              ParagraphItem(
+                id: model.document.allocateID(),
+                content: LineContent(block: BlockStyle(kind: .paragraph, quote: quote)))
+            ]))
+      }
+    }
+    return model.run(
+      operations, origin: .command, caretAfter: ModelPosition(id: paragraph.id, offset: baseOffset))
+      != nil ? .applied : .rejected(.noChange)
+  }
+
+  private static func convertToQuote(
+    paragraphIndex: Int,
+    paragraph: Paragraph,
+    remaining: LineContent,
+    baseOffset: Int,
+    in model: EditorModel
+  ) -> EditorCommandOutcome {
+    let block = paragraph.content.block
+    let nextKind = block.kind.isList ? block.kind : .paragraph
+    let nextDepth = block.kind.isList ? block.depth : 0
+    let nextBlock = BlockStyle(kind: nextKind, depth: nextDepth, quote: block.quote + 1)
+    let updated = remaining.withBlock(nextBlock)
+
+    let paragraphs = model.document.paragraphs
+    let boundarySeparators = EditorBlockBoundary.quoteBoundarySeparatorOperations(
+      around: paragraphIndex...paragraphIndex,
+      in: paragraphs,
+      document: model.document)
+    var operations: [Operation] = [.setContent(id: paragraph.id, content: updated)]
+    if let afterSeparator = boundarySeparators.after {
+      operations.append(afterSeparator)
+    }
+    if let beforeSeparator = boundarySeparators.before {
+      operations.append(beforeSeparator)
+    }
     return model.run(
       operations, origin: .command, caretAfter: ModelPosition(id: paragraph.id, offset: baseOffset))
       != nil ? .applied : .rejected(.noChange)
@@ -564,6 +669,13 @@ public enum EditorBlockConverter {
         ? .applied : .rejected(.noChange)
     }
 
+    let paragraphs = model.document.paragraphs
+    let boundarySeparators = EditorBlockBoundary.quoteBoundarySeparatorOperations(
+      around: paragraphIndex...paragraphIndex,
+      in: paragraphs,
+      document: model.document,
+      includeExistingQuoteBoundaries: true)
+
     var alertHeader = LineContent(block: BlockStyle(kind: .alert(kind), quote: 1))
     alertHeader.hasLeadingBOM = paragraph.content.hasLeadingBOM
 
@@ -574,11 +686,17 @@ public enum EditorBlockConverter {
     bodyContent.originalLineEnding = paragraph.content.originalLineEnding
 
     let bodyID = model.document.allocateID()
-    let operations: [Operation] = [
-      .setContent(id: paragraph.id, content: alertHeader),
+    var operations: [Operation] = [.setContent(id: paragraph.id, content: alertHeader)]
+    if let afterSeparator = boundarySeparators.after {
+      operations.append(afterSeparator)
+    }
+    operations.append(
       .insertParagraphs(
-        afterID: paragraph.id, items: [ParagraphItem(id: bodyID, content: bodyContent)]),
-    ]
+        afterID: paragraph.id,
+        items: [ParagraphItem(id: bodyID, content: bodyContent)]))
+    if let beforeSeparator = boundarySeparators.before {
+      operations.append(beforeSeparator)
+    }
     return model.run(
       operations, origin: .command, caretAfter: ModelPosition(id: bodyID, offset: baseOffset))
       != nil ? .applied : .rejected(.noChange)
@@ -590,6 +708,9 @@ public enum EditorBlockConverter {
     baseOffset: Int,
     in model: EditorModel
   ) -> EditorCommandOutcome {
+    if containsDoubleDollar(remaining.text) {
+      return .rejected(.unsupportedContext)
+    }
     let quote = paragraph.content.block.quote
     let delimiterUnits = Array("$$".utf16)
 
@@ -648,5 +769,15 @@ public enum EditorBlockConverter {
     return model.run(
       operations, origin: .command, caretAfter: ModelPosition(id: nextID, offset: baseOffset))
       != nil ? .applied : .rejected(.noChange)
+  }
+
+  private static func containsDoubleDollar(_ units: [UInt16]) -> Bool {
+    guard units.count >= 2 else { return false }
+    for index in 0..<(units.count - 1) {
+      if units[index] == 0x24 && units[index + 1] == 0x24 {
+        return true
+      }
+    }
+    return false
   }
 }

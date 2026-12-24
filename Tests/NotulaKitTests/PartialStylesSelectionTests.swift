@@ -5,7 +5,8 @@ import Testing
 @testable import NotulaKit
 
 struct PartialStylesSelectionTests {
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-000000000454")!
+  private static let documentID = UUID(
+    uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0x54))
   private static let allToggleStyles: [InlineStyle] = [.bold, .italic, .strike, .highlight, .code]
 
   @Test(arguments: allToggleStyles)

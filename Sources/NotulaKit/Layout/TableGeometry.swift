@@ -7,6 +7,11 @@ public struct TableGeometry: Equatable {
 
   public var columnWidths: [CGFloat]
   public var alignments: [TableAlignment]
+  public var explicitColumnWidths: [CGFloat?]
+
+  public var hasExplicitColumnWidths: Bool {
+    explicitColumnWidths.contains { $0 != nil }
+  }
 
   public var columnStarts: [CGFloat] {
     var starts: [CGFloat] = []
@@ -20,6 +25,16 @@ public struct TableGeometry: Equatable {
 
   public var totalWidth: CGFloat {
     columnWidths.reduce(0) { $0 + $1 + Self.padding * 2 }
+  }
+
+  public init(
+    columnWidths: [CGFloat],
+    alignments: [TableAlignment],
+    explicitColumnWidths: [CGFloat?] = []
+  ) {
+    self.columnWidths = columnWidths
+    self.alignments = alignments
+    self.explicitColumnWidths = explicitColumnWidths
   }
 
   func tabStops(shift: CGFloat) -> [CTTextTab] {

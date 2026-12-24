@@ -24,10 +24,23 @@ public enum Edits {
     var operations: [Operation] = []
     let first = document.paragraphs[i]
     let startLength = first.length
-    if first.content.block.kind.isAttachment || first.content.block.kind == .rule {
-      var empty = LineContent()
-      empty.hasLeadingBOM = first.content.hasLeadingBOM
-      operations.append(.setContent(id: start.id, content: empty))
+    let isBlockOnlyStart: Bool
+    switch first.content.block.kind {
+    case .attachment, .rule, .alert, .tableDelimiter:
+      isBlockOnlyStart = true
+    case .fence:
+      isBlockOnlyStart = StructureRules.needsFollowingParagraph(first, in: document)
+    default:
+      isBlockOnlyStart = false
+    }
+    if isBlockOnlyStart {
+      let targetBlock = BlockStyle(quote: first.content.block.quote)
+      var replacement =
+        start.offset > 0
+        ? first.content.slice(0..<start.offset).withBlock(targetBlock)
+        : LineContent(block: targetBlock)
+      replacement.hasLeadingBOM = first.content.hasLeadingBOM
+      operations.append(.setContent(id: start.id, content: replacement))
     } else if start.offset < startLength {
       operations.append(
         .replaceText(id: start.id, from: start.offset, to: startLength, insert: [], styles: nil))
@@ -68,16 +81,25 @@ public enum Edits {
     let middle = lines[1..<(lines.count - 1)]
     if !middle.isEmpty {
       let original = document.paragraph(withID: at.id)?.content
+      let quote = original?.block.quote ?? 0
       let isLiteral = original?.isAutomaticFormattingDisabled == true
       let middleBlock =
-        isLiteral || original?.block.kind == .code
-        ? original?.block.continuation ?? .paragraph : .paragraph
+        isLiteral || original?.block.kind.isVerbatim == true
+        ? original?.block.continuation ?? BlockStyle(quote: quote)
+        : BlockStyle(quote: quote)
+      let middleLiteralContext: LinePreservation.LiteralContext =
+        isLiteral && !(original?.literalContext == .final && at.offset == (original?.length ?? 0))
+        ? .continuing : .none
       operations.append(
         .insertParagraphs(
           afterID: at.id,
-          items: middle.map {
-            var line = LineContent(text: $0, block: middleBlock)
-            if isLiteral { line.literalContext = .continuing }
+          items: middle.map { units in
+            let spans =
+              styles.flatMap { set in
+                units.isEmpty ? nil : set.map { InlineSpan(0..<units.count, $0) }
+              } ?? []
+            var line = LineContent(text: units, spans: spans, block: middleBlock)
+            line.literalContext = middleLiteralContext
             return ParagraphItem(id: document.allocateID(), content: line)
           }
         ))
@@ -92,7 +114,7 @@ public enum Edits {
   public static func insertLines(
     _ document: NoteDocument, at: ModelPosition, _ lines: [LineContent]
   ) -> (operations: [Operation], caret: ModelPosition) {
-    guard let first = lines.first, let paragraph = document.paragraph(withID: at.id) else {
+    guard !lines.isEmpty, let paragraph = document.paragraph(withID: at.id) else {
       return ([], at)
     }
     let current = paragraph.content
@@ -100,15 +122,27 @@ public enum Edits {
       let plain = lines.map(\.string).joined(separator: "\n")
       return insertPlain(document, at: at, plain, styles: nil)
     }
+    let sanitizedLines = lines.map { line -> LineContent in
+      var copy = line
+      copy.originalLineEnding = nil
+      copy.hasLeadingBOM = false
+      return copy
+    }
+    let first = sanitizedLines[0]
     let quoteOffset = current.block.quote
     func applyingQuoteOffset(_ line: LineContent) -> LineContent {
       guard quoteOffset > 0 else { return line }
       var block = line.block
       block.quote += quoteOffset
+      if case .alert(let kind) = block.kind {
+        let marker = Array(kind.marker.utf16)
+        let text = line.text.isEmpty ? marker : marker + [0x20] + line.text
+        return LineContent(text: text, block: BlockStyle(kind: .paragraph, quote: block.quote))
+      }
       return line.withBlock(block)
     }
     if StructureRules.needsFollowingParagraph(paragraph, in: document) {
-      let items = lines.map { line in
+      let items = sanitizedLines.map { line in
         ParagraphItem(id: document.allocateID(), content: applyingQuoteOffset(line))
       }
       let last = items[items.count - 1]
@@ -119,38 +153,60 @@ public enum Edits {
     }
     let headPart = current.slice(0..<at.offset)
     let tailPart = current.slice(at.offset..<current.length)
+    let lastLine = sanitizedLines[sanitizedLines.count - 1]
+    let needsHeadSplit = !headPart.isEmpty && isBlockOnlyLine(first)
+    let needsTailSplit = !tailPart.isEmpty && isBlockOnlyLine(lastLine)
+    if needsHeadSplit || needsTailSplit {
+      return insertBlockBoundaryLines(
+        document,
+        at: at,
+        current: current,
+        lines: sanitizedLines,
+        headIsEmpty: headPart.isEmpty,
+        tailIsEmpty: tailPart.isEmpty,
+        applyingQuoteOffset: applyingQuoteOffset
+      )
+    }
     func joined(_ left: LineContent, _ right: LineContent, block: BlockStyle) -> LineContent {
       var result = left.withBlock(block)
       result.append(right)
       return result
     }
-    let firstBlock: BlockStyle
-    if headPart.isEmpty && first.block != .paragraph {
-      var adopted = first.block
-      adopted.quote += quoteOffset
-      firstBlock = adopted
-    } else {
-      firstBlock = current.block
-    }
-    if lines.count == 1 {
-      var merged = joined(joined(headPart, first, block: firstBlock), tailPart, block: firstBlock)
+    let adoptsFirstBlock =
+      headPart.isEmpty && (first.block != .paragraph || first.isAutomaticFormattingDisabled)
+    let insertedFirst = adoptsFirstBlock ? applyingQuoteOffset(first) : first
+    let firstBlock = adoptsFirstBlock ? insertedFirst.block : current.block
+    let headWithFirst: LineContent =
+      headPart.isEmpty
+      ? insertedFirst.withBlock(firstBlock)
+      : joined(headPart, insertedFirst, block: firstBlock)
+    if sanitizedLines.count == 1 {
+      var merged =
+        tailPart.isEmpty
+        ? headWithFirst
+        : joined(headWithFirst, tailPart, block: firstBlock)
       merged.hasLeadingBOM = current.hasLeadingBOM
       merged.originalLineEnding = current.originalLineEnding
       return (
         [.setContent(id: at.id, content: merged)],
-        ModelPosition(id: at.id, offset: headPart.length + first.length)
+        ModelPosition(id: at.id, offset: headPart.length + insertedFirst.length)
       )
     }
-    let last = applyingQuoteOffset(lines[lines.count - 1])
-    var head = joined(headPart, first, block: firstBlock)
+    let last = applyingQuoteOffset(lastLine)
+    var head = headWithFirst
     head.hasLeadingBOM = current.hasLeadingBOM
-    var tail = joined(last, tailPart, block: last.block)
+    head.originalLineEnding = nil
+    var tail =
+      tailPart.isEmpty
+      ? last
+      : joined(last, tailPart, block: last.block)
+    tail.hasLeadingBOM = false
     tail.originalLineEnding = current.originalLineEnding
     let tailID = document.allocateID()
     var operations: [Operation] = [
       .split(id: at.id, at: at.offset, newID: tailID, parts: SplitParts(head: head, tail: tail))
     ]
-    let middle = lines[1..<(lines.count - 1)]
+    let middle = sanitizedLines[1..<(sanitizedLines.count - 1)]
     if !middle.isEmpty {
       operations.append(
         .insertParagraphs(
@@ -201,5 +257,62 @@ public enum Edits {
           ids: old[(prefix + insertedCount)..<(prefix + removedCount)].map(\.id)))
     }
     return operations
+  }
+
+  private static func isBlockOnlyLine(_ line: LineContent) -> Bool {
+    if line.isAutomaticFormattingDisabled { return true }
+    switch line.block.kind {
+    case .fence, .code, .tableHeader, .tableDelimiter, .tableRow, .alert, .rule, .attachment:
+      return true
+    case .paragraph, .heading, .bullet, .ordered:
+      return false
+    }
+  }
+
+  private static func insertBlockBoundaryLines(
+    _ document: NoteDocument,
+    at: ModelPosition,
+    current: LineContent,
+    lines: [LineContent],
+    headIsEmpty: Bool,
+    tailIsEmpty: Bool,
+    applyingQuoteOffset: (LineContent) -> LineContent
+  ) -> (operations: [Operation], caret: ModelPosition) {
+    if headIsEmpty {
+      var head = applyingQuoteOffset(lines[0])
+      head.hasLeadingBOM = current.hasLeadingBOM
+      var tail = current
+      tail.hasLeadingBOM = false
+      let tailID = document.allocateID()
+      var operations: [Operation] = [
+        .split(id: at.id, at: at.offset, newID: tailID, parts: SplitParts(head: head, tail: tail))
+      ]
+      let remaining = lines.dropFirst().map {
+        ParagraphItem(id: document.allocateID(), content: applyingQuoteOffset($0))
+      }
+      if !remaining.isEmpty {
+        operations.append(.insertParagraphs(afterID: at.id, items: remaining))
+        let last = remaining[remaining.count - 1]
+        return (operations, ModelPosition(id: last.id, offset: last.content.length))
+      }
+      return (operations, ModelPosition(id: at.id, offset: head.length))
+    }
+
+    let items = lines.map {
+      ParagraphItem(id: document.allocateID(), content: applyingQuoteOffset($0))
+    }
+    let last = items[items.count - 1]
+    let caret = ModelPosition(id: last.id, offset: last.content.length)
+    if tailIsEmpty {
+      return ([.insertParagraphs(afterID: at.id, items: items)], caret)
+    }
+
+    let (head, tail) = current.split(at: at.offset, tailBlock: current.block.continuation)
+    let tailID = document.allocateID()
+    let operations: [Operation] = [
+      .split(id: at.id, at: at.offset, newID: tailID, parts: SplitParts(head: head, tail: tail)),
+      .insertParagraphs(afterID: at.id, items: items),
+    ]
+    return (operations, caret)
   }
 }

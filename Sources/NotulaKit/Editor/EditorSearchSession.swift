@@ -286,7 +286,7 @@ public final class EditorSearchSession {
       guard match.start.offset <= match.end.offset else { return nil }
       let content = startParagraph.content
       switch content.block.kind {
-      case .tableDelimiter, .attachment, .rule:
+      case .tableDelimiter, .attachment, .rule, .alert, .fence:
         return nil
       default:
         break
@@ -336,7 +336,7 @@ public final class EditorSearchSession {
     for paragraphIndex in startParagraphIndex...endParagraphIndex {
       let kind = model.document.paragraphs[paragraphIndex].content.block.kind
       switch kind {
-      case .tableDelimiter, .attachment, .rule:
+      case .tableDelimiter, .attachment, .rule, .alert, .fence:
         return nil
       default:
         if kind.isTable { return nil }

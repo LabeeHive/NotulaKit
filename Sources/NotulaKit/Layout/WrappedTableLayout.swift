@@ -5,19 +5,23 @@ import Foundation
 struct WrappedTableLayout {
   let geometry: TableGeometry
   let isStacked: Bool
-  private let shouldWrapLines: Bool
+  private let shouldWrapAllLines: Bool
+  private let explicitColumnWidths: [CGFloat?]
   private let starts: [CGFloat]
 
   init?(
-    table: TableGeometry, availableWidth: CGFloat, bodySize: CGFloat, hasHardBreaks: Bool = false
+    table: TableGeometry, availableWidth: CGFloat, bodySize: CGFloat,
+    hasHardBreaks: Bool = false, isHorizontalScrollEnabled: Bool = false
   ) {
     let natural = table.columnWidths
     guard !natural.isEmpty else { return nil }
-    if table.totalWidth <= availableWidth {
-      guard hasHardBreaks else { return nil }
+    let hasExplicit = table.hasExplicitColumnWidths
+    if table.totalWidth <= availableWidth || isHorizontalScrollEnabled {
+      guard hasHardBreaks || hasExplicit else { return nil }
       geometry = table
       isStacked = false
-      shouldWrapLines = false
+      shouldWrapAllLines = false
+      explicitColumnWidths = table.explicitColumnWidths
       starts = geometry.columnStarts
       return
     }
@@ -33,9 +37,12 @@ struct WrappedTableLayout {
       let fraction = (contentWidth - minimum) / max(1, natural.reduce(0, +) - minimum)
       widths = zip(natural, minima).map { width, base in base + (width - base) * fraction }
     }
-    geometry = TableGeometry(columnWidths: widths, alignments: table.alignments)
+    geometry = TableGeometry(
+      columnWidths: widths, alignments: table.alignments,
+      explicitColumnWidths: table.explicitColumnWidths)
     isStacked = widths.count < natural.count
-    shouldWrapLines = true
+    shouldWrapAllLines = true
+    explicitColumnWidths = table.explicitColumnWidths
     starts = geometry.columnStarts
   }
 
@@ -54,12 +61,15 @@ struct WrappedTableLayout {
       let column = isStacked ? 0 : min(index, starts.count - 1)
       let width = geometry.columnWidths[column]
       let alignment = index < geometry.alignments.count ? geometry.alignments[index] : .none
+      let shouldWrapColumn =
+        shouldWrapAllLines
+        || (column < explicitColumnWidths.count && explicitColumnWidths[column] != nil)
       var y = isStacked ? bottom : top
       for segment in hardBreakSegments(in: units, cell: cell) {
         var start = segment.lowerBound
         repeat {
           let range =
-            shouldWrapLines
+            shouldWrapColumn
             ? lineRange(
               in: text, typesetter: typesetter, remaining: start..<segment.upperBound, width: width)
             : start..<segment.upperBound

@@ -78,7 +78,7 @@ public final class History {
   }
 
   public func mergeLastTwo() {
-    if done.count < 2 { return }
+    guard done.count >= 2 else { return }
     let newest = done.removeLast()
     let index = done.count - 1
     done[index].forward.append(contentsOf: newest.forward)

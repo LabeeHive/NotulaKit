@@ -45,10 +45,12 @@ struct RandomEditingTests {
   }
 
   @Test(arguments: seeds)
-  func edit_RandomSeed_KeepsInvariantsAndUndoRestoresBytes(seed: UInt64) {
+  func edit_RandomSeed_KeepsInvariantsAndUndoRestoresBytes(seed: UInt64) throws {
     // Arrange
     var generator = SeededGenerator(seed: seed)
-    let source = MarkdownCodecTests.corpus.randomElement(using: &generator)! + "\n- item **b**\n本文"
+    let source =
+      try #require(MarkdownCodecTests.corpus.randomElement(using: &generator))
+      + "\n- item **b**\n本文"
     var clock = 0.0
     let model = EditorModel(
       markdown: source, history: History(groupDelay: 0.5, maxEntries: 200, now: { clock }))
@@ -100,16 +102,20 @@ struct RandomEditingTests {
   static func randomContent(_ generator: inout SeededGenerator) -> LineContent {
     let length = Int.random(in: 0...14, using: &generator)
     var text = ""
-    for _ in 0..<length { text += alphabet.randomElement(using: &generator)! }
+    for _ in 0..<length {
+      if let element = alphabet.randomElement(using: &generator) { text += element }
+    }
     let units = Array(text.utf16)
     var spans: [InlineSpan] = []
     if !units.isEmpty {
       for _ in 0..<Int.random(in: 0...3, using: &generator) {
         let a = Int.random(in: 0..<units.count, using: &generator)
         let b = Int.random(in: (a + 1)...units.count, using: &generator)
-        let style = [
-          InlineStyle.bold, .italic, .strike, .code, .link("https://e.x/\(a)"),
-        ].randomElement(using: &generator)!
+        guard
+          let style = [
+            InlineStyle.bold, .italic, .strike, .code, .link("https://e.x/\(a)"),
+          ].randomElement(using: &generator)
+        else { continue }
         spans.append(InlineSpan(a..<b, style))
       }
     }
@@ -117,7 +123,9 @@ struct RandomEditingTests {
       .paragraph, .paragraph, .heading(level: 2), .bullet(marker: 0x2D, task: nil),
       .bullet(marker: 0x2A, task: .open), .ordered(number: 3, delimiter: 0x2E, task: nil),
     ]
-    let kind = kinds.randomElement(using: &generator)!
+    guard let kind = kinds.randomElement(using: &generator) else {
+      return LineContent(text: units, spans: spans)
+    }
     let depth = kind.isList ? Int.random(in: 0...1, using: &generator) : 0
     return LineContent(
       text: units, spans: spans,
@@ -138,7 +146,7 @@ struct RandomEditingTests {
         TextPosition(paragraph: paragraph, offset: Int.random(in: 0...length, using: &generator)))
       switch Int.random(in: 0..<15, using: &generator) {
       case 0, 1, 2:
-        model.insert(Self.alphabet.randomElement(using: &generator)!)
+        if let text = Self.alphabet.randomElement(using: &generator) { model.insert(text) }
       case 3:
         model.newline()
       case 4:
@@ -150,7 +158,10 @@ struct RandomEditingTests {
         model.select(
           anchor: model.caret,
           head: TextPosition(paragraph: other, offset: document.paragraphs[other].length / 2))
-        model.toggle([.bold, .italic, .code, .strike].randomElement(using: &generator)!)
+        if let style = [InlineStyle.bold, .italic, .code, .strike].randomElement(using: &generator)
+        {
+          model.toggle(style)
+        }
       case 7:
         model.insertMarkdown("x **y**\n- z")
       case 8:
@@ -163,7 +174,7 @@ struct RandomEditingTests {
         model.insert("| a | b |")
         model.newline()
       case 13:
-        model.setAlert(AlertKind.allCases.randomElement(using: &generator)!)
+        if let alert = AlertKind.allCases.randomElement(using: &generator) { model.setAlert(alert) }
       case 14:
         model.insert("[!NOTE]")
         model.newline()

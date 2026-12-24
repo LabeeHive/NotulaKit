@@ -193,15 +193,7 @@ public enum InlineParser {
             lines[active.closeLine], from: active.closeCol + active.run,
             leadingCode: active.closeSlice, references: references,
             followingLines: closeFollowing, lineIndex: active.closeLine)
-          if let nextOpened = closeParsed.openedCode {
-            results.append(
-              ParagraphLineParse(
-                result: closeParsed.result, isEndingInCodeSpan: true, isStartingInCodeSpan: true,
-                shouldStripLeadingBreakSpace: nextOpened.shouldStripLeadingBreakSpace,
-                shouldStripTrailingBreakSpace: active.shouldStripTrailingBreakSpace))
-            currentLine = active.closeLine + 1
-            active = nextOpened
-          } else {
+          guard let nextOpened = closeParsed.openedCode else {
             results.append(
               ParagraphLineParse(
                 result: closeParsed.result, isEndingInCodeSpan: false, isStartingInCodeSpan: true,
@@ -210,6 +202,13 @@ public enum InlineParser {
             lineIndex = active.closeLine + 1
             break
           }
+          results.append(
+            ParagraphLineParse(
+              result: closeParsed.result, isEndingInCodeSpan: true, isStartingInCodeSpan: true,
+              shouldStripLeadingBreakSpace: nextOpened.shouldStripLeadingBreakSpace,
+              shouldStripTrailingBreakSpace: active.shouldStripTrailingBreakSpace))
+          currentLine = active.closeLine + 1
+          active = nextOpened
         }
       } else {
         results.append(

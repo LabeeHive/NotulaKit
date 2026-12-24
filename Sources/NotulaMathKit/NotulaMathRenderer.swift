@@ -344,7 +344,11 @@ public final class NotulaMathRenderer: MathRendererProtocol, @unchecked Sendable
       kCTFontAttributeName: font,
       kCTForegroundColorAttributeName: color,
     ]
-    let attributed = CFAttributedStringCreate(nil, text as CFString, attributes as CFDictionary)!
+    guard
+      let attributed = CFAttributedStringCreate(nil, text as CFString, attributes as CFDictionary)
+    else {
+      return .space(width: 0)
+    }
     let line = CTLineCreateWithAttributedString(attributed)
     var ascent: CGFloat = 0
     var descent: CGFloat = 0

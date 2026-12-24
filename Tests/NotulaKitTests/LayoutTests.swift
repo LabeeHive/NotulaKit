@@ -685,11 +685,9 @@ struct LayoutTests {
     for snapshot in snapshots {
       #expect(snapshot.initialHeight == snapshot.measuredHeight)
       #expect(snapshot.initialTop == snapshot.measuredTop)
-      if let expected = baseline[snapshot.key] {
-        #expect(snapshot == expected)
-      } else {
-        baseline[snapshot.key] = snapshot
-      }
+      let expected = baseline[snapshot.key] ?? snapshot
+      baseline[snapshot.key] = expected
+      #expect(snapshot == expected)
     }
     #expect(baseline.count == specs.count)
     #expect(baseline[0]?.initialHeight != baseline[1]?.initialHeight)

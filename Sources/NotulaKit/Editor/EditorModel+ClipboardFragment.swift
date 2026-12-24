@@ -41,34 +41,42 @@ extension EditorModel {
     if case .tableDelimiter = document.paragraphs[targetIndex].content.block.kind {
       return false
     }
+    let savedOnEdit = onEdit
+    onEdit = nil
+    let revisionBefore = revision
     let hasReplacedSelection = deleteSelection()
-    moveOffAlertTitle()
+    let hasCreatedAlertBody = moveOffAlertTitle()
     let lines =
       currentParagraph.content.block.kind.isTableCells
       ? Self.sanitizedLinesForTableCell(rawLines) : rawLines
     let result = Edits.insertLines(document, at: modelPosition(caret), lines)
     let pasted = run(result.operations, origin: .paste, caretAfter: result.caret)
-    if hasReplacedSelection, pasted != nil { history.mergeLastTwo() }
+    if hasCreatedAlertBody, pasted != nil { history.mergeLastTwo() }
+    if hasReplacedSelection, pasted != nil || hasCreatedAlertBody { history.mergeLastTwo() }
+    onEdit = savedOnEdit
+    if revision != revisionBefore { onEdit?() }
     return pasted != nil || hasReplacedSelection
   }
 
   private static func sanitizedLinesForTableCell(_ lines: [LineContent]) -> [LineContent] {
     let sanitized = lines.map { line -> LineContent in
-      guard line.text.contains(TableCellLayout.separator) else { return line }
-      let text = line.text.map { $0 == TableCellLayout.separator ? UInt16(0x20) : $0 }
+      let text = line.text.map { unit -> UInt16 in
+        (unit == TableCellLayout.separator || unit == 0x0A || unit == 0x0D) ? 0x20 : unit
+      }
       return LineContent(
-        text: text, spans: line.spans, block: line.block, linkReferences: line.linkReferences)
+        text: text,
+        spans: line.spans,
+        block: .paragraph,
+        linkReferences: line.linkReferences,
+        inlineDelimiters: line.inlineDelimiters,
+        inlineSources: line.inlineSources,
+        inlineLinkFormats: line.inlineLinkFormats)
     }
     guard sanitized.count > 1 else { return sanitized }
-    var combined = LineContent(
-      text: sanitized[0].text, spans: sanitized[0].spans, block: .paragraph,
-      linkReferences: sanitized[0].linkReferences)
+    var combined = sanitized[0]
     for line in sanitized.dropFirst() {
       combined.append(LineContent(" "))
-      combined.append(
-        LineContent(
-          text: line.text, spans: line.spans, block: .paragraph,
-          linkReferences: line.linkReferences))
+      combined.append(line)
     }
     return [combined]
   }

@@ -125,11 +125,21 @@ public struct EditorFormattingProxy {
     if host.isReadOnly { return .rejected(.readOnly) }
     if model.marked != nil { return .rejected(.composing) }
     if text.isEmpty { return .rejected(.noChange) }
-    let targetIndex = model.selection?.start.paragraph ?? model.caret.paragraph
-    guard model.document.paragraphs.indices.contains(targetIndex) else {
+    let paragraphRange: ClosedRange<Int> =
+      model.selection.map { $0.start.paragraph...$0.end.paragraph }
+      ?? model.caret.paragraph...model.caret.paragraph
+    guard paragraphRange.lowerBound >= 0,
+      paragraphRange.upperBound < model.document.paragraphs.count
+    else {
       return .rejected(.invalidRange)
     }
-    if case .tableDelimiter = model.document.paragraphs[targetIndex].content.block.kind {
+    let touchesDelimiter = paragraphRange.contains { index in
+      if case .tableDelimiter = model.document.paragraphs[index].content.block.kind {
+        return true
+      }
+      return false
+    }
+    if touchesDelimiter {
       return .rejected(.unsupportedContext)
     }
     let revisionBefore = model.revision

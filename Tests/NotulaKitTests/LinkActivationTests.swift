@@ -4,7 +4,7 @@ import Testing
 @testable import NotulaKit
 
 struct LinkActivationTests {
-  @Test func linkActivation_TimestampLink_ReturnsExactMetadata() {
+  @Test func linkActivation_TimestampLink_ReturnsExactMetadata() throws {
     // Arrange
     let model = EditorModel(markdown: "Watch [12:34](https://youtu.be/abc?t=754) now")
 
@@ -17,7 +17,7 @@ struct LinkActivationTests {
     #expect(
       activation
         == LinkActivation(
-          url: URL(string: "https://youtu.be/abc?t=754")!,
+          url: try #require(URL(string: "https://youtu.be/abc?t=754")),
           rawURL: "https://youtu.be/abc?t=754",
           displayText: "12:34",
           paragraphIndex: 0,
@@ -27,7 +27,7 @@ struct LinkActivationTests {
     #expect(afterLink == nil)
   }
 
-  @Test func linkActivation_JapaneseAndEmojiText_ComputesUTF16RangeAndDisplayText() {
+  @Test func linkActivation_JapaneseAndEmojiText_ComputesUTF16RangeAndDisplayText() throws {
     // Arrange
     let model = EditorModel(markdown: "😀前[日本語🎬リンク](https://example.com/jp)後")
 
@@ -42,7 +42,7 @@ struct LinkActivationTests {
     #expect(
       onLink
         == LinkActivation(
-          url: URL(string: "https://example.com/jp")!,
+          url: try #require(URL(string: "https://example.com/jp")),
           rawURL: "https://example.com/jp",
           displayText: "日本語🎬リンク",
           paragraphIndex: 0,
@@ -52,7 +52,7 @@ struct LinkActivationTests {
     #expect(afterLink == nil)
   }
 
-  @Test func linkActivation_ReferenceLink_ResolvesDestinationAndParagraphIndex() {
+  @Test func linkActivation_ReferenceLink_ResolvesDestinationAndParagraphIndex() throws {
     // Arrange
     let markdown =
       "First paragraph\nSee [Reference Guide][guide] here\n\n[guide]: https://example.org/guide"
@@ -65,7 +65,7 @@ struct LinkActivationTests {
     #expect(
       activation
         == LinkActivation(
-          url: URL(string: "https://example.org/guide")!,
+          url: try #require(URL(string: "https://example.org/guide")),
           rawURL: "https://example.org/guide",
           displayText: "Reference Guide",
           paragraphIndex: 1,

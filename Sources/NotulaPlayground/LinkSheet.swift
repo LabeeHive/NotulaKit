@@ -7,19 +7,30 @@ struct LinkSheet: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Text("Link").font(.headline)
-      TextField("https://", text: $url)
-        .textFieldStyle(.roundedBorder)
-        .frame(width: 360)
-        .onSubmit { apply(url) }
+      Text(String(localized: "playground.linkSheet.title", defaultValue: "Link"))
+        .font(.headline)
+      TextField(
+        String(localized: "playground.linkSheet.urlPlaceholder", defaultValue: "https://"),
+        text: $url
+      )
+      .textFieldStyle(.roundedBorder)
+      .frame(width: 360)
+      .onSubmit { apply(url) }
       HStack {
-        Button("Remove Link") { apply(nil) }
+        Button(String(localized: "playground.linkSheet.remove", defaultValue: "Remove Link")) {
+          apply(nil)
+        }
         Spacer()
-        Button("Cancel", role: .cancel) { cancel() }
-          .keyboardShortcut(.cancelAction)
-        Button("Apply") { apply(url) }
-          .keyboardShortcut(.defaultAction)
-          .disabled(url.isEmpty)
+        Button(
+          String(localized: "playground.linkSheet.cancel", defaultValue: "Cancel"),
+          role: .cancel
+        ) { cancel() }
+        .keyboardShortcut(.cancelAction)
+        Button(String(localized: "playground.linkSheet.apply", defaultValue: "Apply")) {
+          apply(url)
+        }
+        .keyboardShortcut(.defaultAction)
+        .disabled(url.isEmpty)
       }
     }
     .padding(20)

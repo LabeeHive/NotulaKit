@@ -36,13 +36,26 @@ public struct EditorViewportProxy {
     case .failure(let rejection):
       return .rejected(rejection)
     case .success(let resolved):
+      var destination = resolved
       if movesCaret {
-        model.setCaret(resolved.position)
+        if model.marked != nil {
+          if let platformHost = host as? PlatformEditorHost {
+            platformHost.finishMarkedTextIfNeeded()
+          } else {
+            model.commitMarked()
+          }
+          if case .success(let refreshed) = model.resolveScrollTarget(
+            target, documentID: session.documentID, layout: layout)
+          {
+            destination = refreshed
+          }
+        }
+        model.setCaret(destination.position)
       }
-      let rect = layout.caretRect(resolved.position)
-      host.scrollToViewportY(max(0, rect.minY - resolved.topOffset), movesCaret: movesCaret)
+      let rect = layout.caretRect(destination.position)
+      host.scrollToViewportY(max(0, rect.minY - destination.topOffset), movesCaret: movesCaret)
       session.syncState()
-      return .scrolled(resolved.position)
+      return .scrolled(destination.position)
     }
   }
 }

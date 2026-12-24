@@ -52,6 +52,11 @@ public enum BlockKind: Hashable, Sendable {
     }
   }
 
+  public var isFence: Bool {
+    if case .fence = self { return true }
+    return false
+  }
+
   public var continuation: BlockKind {
     switch self {
     case .bullet(let marker, let task): .bullet(marker: marker, task: task == nil ? nil : .open)

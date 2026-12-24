@@ -95,7 +95,7 @@ private final class SpyOutlineEditorHost: EditorHostProtocol {
 
 @MainActor
 struct NotulaEditorOutlinePerfTests {
-  private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000901")!
+  private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x01))
 
   @Test func outlineContainingSection_CaretParagraphAndID_MatchesHeadings() throws {
     // Arrange

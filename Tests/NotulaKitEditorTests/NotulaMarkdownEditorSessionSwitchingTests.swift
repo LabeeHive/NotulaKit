@@ -61,8 +61,8 @@
 
   @MainActor
   struct NotulaMarkdownEditorSessionSwitchingTests {
-    private static let idA = UUID(uuidString: "00000000-0000-0000-0000-000000000301")!
-    private static let idB = UUID(uuidString: "00000000-0000-0000-0000-000000000302")!
+    private static let idA = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x01))
+    private static let idB = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x02))
 
     @Test func editor_SwitchingDocumentsABA_IsolatesSearchEditAndStaleInsertion() {
       // Arrange

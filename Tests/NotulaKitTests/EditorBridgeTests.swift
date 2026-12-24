@@ -6,8 +6,8 @@ import Testing
 @testable import NotulaMarkdownKit
 
 struct EditorBridgeTests {
-  private static let firstDocID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
-  private static let secondDocID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+  private static let firstDocID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01))
+  private static let secondDocID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02))
 
   @Test func toggleStyleCommand_JapaneseAndEmojiSelection_TogglesAndUndoes() {
     // Arrange

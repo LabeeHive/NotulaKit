@@ -84,7 +84,7 @@ private final class StubAttachmentReplaceHost: EditorHostProtocol {
 
 @MainActor
 struct NotulaEditorAttachmentReplaceTests {
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-000000000602")!
+  private static let documentID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x06, 0x02))
 
   @Test func session_ReplaceWithTextAndLink_ReplacesInSingleUndoAndSupportsUndoRedo() {
     // Arrange

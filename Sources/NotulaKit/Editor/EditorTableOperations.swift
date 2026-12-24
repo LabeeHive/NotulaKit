@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public enum EditorTableOperations {
@@ -8,6 +9,7 @@ public enum EditorTableOperations {
     let endParagraph: Int
     let quote: Int
     let alignments: [TableAlignment]
+    let columnWidths: [Double?]?
     let coordinate: EditorTableCellCoordinate
 
     var delimiterParagraph: Int { startParagraph + 1 }
@@ -22,16 +24,34 @@ public enum EditorTableOperations {
   private struct CellData {
     let text: [UInt16]
     let spans: [InlineSpan]
+    let linkReferences: [LinkReferenceAnnotation]
+    let inlineDelimiters: [InlineDelimiterAnnotation]
     let inlineSources: [InlineSourceAnnotation]
+    let inlineLinkFormats: [InlineLinkFormatAnnotation]
 
     init(
       text: [UInt16],
       spans: [InlineSpan] = [],
-      inlineSources: [InlineSourceAnnotation] = []
+      linkReferences: [LinkReferenceAnnotation] = [],
+      inlineDelimiters: [InlineDelimiterAnnotation] = [],
+      inlineSources: [InlineSourceAnnotation] = [],
+      inlineLinkFormats: [InlineLinkFormatAnnotation] = []
     ) {
       self.text = text
       self.spans = spans
+      self.linkReferences = linkReferences
+      self.inlineDelimiters = inlineDelimiters
       self.inlineSources = inlineSources
+      self.inlineLinkFormats = inlineLinkFormats
+    }
+
+    init(slice: LineContent) {
+      self.text = slice.text
+      self.spans = slice.spans
+      self.linkReferences = slice.linkReferences
+      self.inlineDelimiters = slice.inlineDelimiters
+      self.inlineSources = slice.inlineSources
+      self.inlineLinkFormats = slice.inlineLinkFormats
     }
   }
 
@@ -56,6 +76,420 @@ public enum EditorTableOperations {
       return nil
     }
     return tableContext(in: model, at: position)?.coordinate
+  }
+
+  public static func cellTextRange(
+    in model: EditorModel,
+    at position: TextPosition? = nil
+  ) -> Range<Int>? {
+    guard case .success(let targetPosition) = resolvePosition(position, in: model) else {
+      return nil
+    }
+    guard let context = tableContext(in: model, at: targetPosition) else { return nil }
+    let text = model.document.paragraphs[targetPosition.paragraph].content.text
+    let ranges = TableCellLayout.cellRanges(text)
+    let column = context.coordinate.columnIndex
+    guard column >= 0, column < ranges.count else { return nil }
+    return ranges[column]
+  }
+
+  public static func columnWidths(
+    in model: EditorModel,
+    at position: TextPosition? = nil
+  ) -> [CGFloat?]? {
+    guard case .success(let targetPosition) = resolvePosition(position, in: model) else {
+      return nil
+    }
+    guard let context = tableContext(in: model, forTableAt: targetPosition.paragraph) else {
+      return nil
+    }
+    if let widths = context.columnWidths {
+      return (0..<context.columnCount).map { col in
+        col < widths.count ? widths[col].map { CGFloat($0) } : nil
+      }
+    }
+    return [CGFloat?](repeating: nil, count: context.columnCount)
+  }
+
+  @discardableResult
+  public static func setColumnWidth(
+    _ width: CGFloat?,
+    at columnIndex: Int,
+    inTableAt paragraphIndex: Int? = nil,
+    in model: EditorModel,
+    isReadOnly: Bool = false
+  ) -> EditorCommandOutcome {
+    if let rejection = guardEditable(model: model, isReadOnly: isReadOnly) {
+      return .rejected(rejection)
+    }
+    let context: TableContext
+    if let paragraphIndex {
+      guard paragraphIndex >= 0, paragraphIndex < model.document.count else {
+        return .rejected(.invalidRange)
+      }
+      guard let resolved = tableContext(in: model, forTableAt: paragraphIndex) else {
+        return .rejected(.unsupportedContext)
+      }
+      context = resolved
+    } else {
+      guard let resolved = tableContext(in: model, forTableAt: model.caret.paragraph) else {
+        return .rejected(.unsupportedContext)
+      }
+      context = resolved
+    }
+    guard columnIndex >= 0, columnIndex < context.columnCount else {
+      return .rejected(.invalidRange)
+    }
+    let normalizedWidth: Double?
+    if let width {
+      guard width.isFinite, width > 0 else { return .rejected(.invalidRange) }
+      normalizedWidth = max(
+        BlockStyle.minimumTableColumnWidth,
+        min(Double(width), BlockStyle.maximumTableColumnWidth))
+    } else {
+      normalizedWidth = nil
+    }
+    var widths =
+      context.columnWidths ?? [Double?](repeating: nil, count: context.columnCount)
+    if widths[columnIndex] == normalizedWidth {
+      return .rejected(.noChange)
+    }
+    widths[columnIndex] = normalizedWidth
+    let updatedWidths = widths.contains(where: { $0 != nil }) ? widths : nil
+    let delimiterParagraph = model.document.paragraphs[context.delimiterParagraph]
+    let updated = delimiterContent(
+      alignments: context.alignments,
+      columnWidths: updatedWidths,
+      quote: context.quote,
+      preservingMetadataFrom: delimiterParagraph.content)
+    let currentParagraph = model.document.paragraphs[model.caret.paragraph]
+    let caretAfter = ModelPosition(id: currentParagraph.id, offset: model.caret.offset)
+    return model.run(
+      [.setContent(id: delimiterParagraph.id, content: updated)],
+      origin: .command, caretAfter: caretAfter) != nil
+      ? .applied : .rejected(.invalidRange)
+  }
+
+  @discardableResult
+  public static func appendRow(
+    inTableAt paragraphIndex: Int,
+    in model: EditorModel,
+    isReadOnly: Bool = false
+  ) -> EditorCommandOutcome {
+    if let rejection = guardEditable(model: model, isReadOnly: isReadOnly) {
+      return .rejected(rejection)
+    }
+    guard paragraphIndex >= 0, paragraphIndex < model.document.count else {
+      return .rejected(.invalidRange)
+    }
+    guard let context = tableContext(in: model, forTableAt: paragraphIndex) else {
+      return .rejected(.unsupportedContext)
+    }
+    let afterID = model.document.paragraphs[context.endParagraph].id
+    let newRowID = model.document.allocateID()
+    let empty = emptyRow(columns: context.columnCount, quote: context.quote)
+    let operations: [Operation] = [
+      .insertParagraphs(afterID: afterID, items: [ParagraphItem(id: newRowID, content: empty)])
+    ]
+    let caretAfter = ModelPosition(id: newRowID, offset: 0)
+    return model.run(operations, origin: .command, caretAfter: caretAfter) != nil
+      ? .applied : .rejected(.invalidRange)
+  }
+
+  @discardableResult
+  public static func appendColumn(
+    inTableAt paragraphIndex: Int,
+    in model: EditorModel,
+    isReadOnly: Bool = false
+  ) -> EditorCommandOutcome {
+    if let rejection = guardEditable(model: model, isReadOnly: isReadOnly) {
+      return .rejected(rejection)
+    }
+    guard paragraphIndex >= 0, paragraphIndex < model.document.count else {
+      return .rejected(.invalidRange)
+    }
+    guard let context = tableContext(in: model, forTableAt: paragraphIndex) else {
+      return .rejected(.unsupportedContext)
+    }
+    let newColumnIndex = context.columnCount
+    var alignments = context.alignments
+    alignments.append(.none)
+    var updatedWidths = context.columnWidths
+    if var widths = updatedWidths {
+      widths.append(nil)
+      updatedWidths = widths
+    }
+    let paragraphs = model.document.paragraphs
+    let caretParagraphIndex: Int
+    if model.caret.paragraph >= context.startParagraph,
+      model.caret.paragraph <= context.endParagraph,
+      model.caret.paragraph != context.delimiterParagraph
+    {
+      caretParagraphIndex = model.caret.paragraph
+    } else {
+      caretParagraphIndex = context.startParagraph
+    }
+    var operations: [Operation] = []
+    var caretOffset = 0
+    for index in context.startParagraph...context.endParagraph {
+      let paragraph = paragraphs[index]
+      if index == context.delimiterParagraph {
+        let delimiter = delimiterContent(
+          alignments: alignments,
+          columnWidths: updatedWidths,
+          quote: context.quote,
+          preservingMetadataFrom: paragraph.content)
+        operations.append(.setContent(id: paragraph.id, content: delimiter))
+        continue
+      }
+      var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
+      cells.append(CellData(text: []))
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
+      operations.append(.setContent(id: paragraph.id, content: updated))
+      if index == caretParagraphIndex {
+        caretOffset = cellStartOffset(in: updated.text, column: newColumnIndex)
+      }
+    }
+    let caretAfter = ModelPosition(id: paragraphs[caretParagraphIndex].id, offset: caretOffset)
+    return model.run(operations, origin: .command, caretAfter: caretAfter) != nil
+      ? .applied : .rejected(.invalidRange)
+  }
+
+  @discardableResult
+  public static func moveRow(
+    from sourceRow: Int,
+    to destinationRow: Int,
+    inTableAt paragraphIndex: Int,
+    in model: EditorModel,
+    isReadOnly: Bool = false
+  ) -> EditorCommandOutcome {
+    if let rejection = guardEditable(model: model, isReadOnly: isReadOnly) {
+      return .rejected(rejection)
+    }
+    guard paragraphIndex >= 0, paragraphIndex < model.document.count else {
+      return .rejected(.invalidRange)
+    }
+    guard let context = tableContext(in: model, forTableAt: paragraphIndex) else {
+      return .rejected(.unsupportedContext)
+    }
+    if sourceRow == 0 || destinationRow == 0 {
+      return .rejected(.unsupportedContext)
+    }
+    guard sourceRow >= 1, sourceRow < context.rowCount,
+      destinationRow >= 1, destinationRow < context.rowCount
+    else {
+      return .rejected(.invalidRange)
+    }
+    if sourceRow == destinationRow {
+      return .rejected(.noChange)
+    }
+    let paragraphs = model.document.paragraphs
+    let bodyIndices = Array((context.startParagraph + 2)...context.endParagraph)
+    var contents = bodyIndices.map { paragraphs[$0].content }
+    let moved = contents.remove(at: sourceRow - 1)
+    contents.insert(moved, at: destinationRow - 1)
+    var operations: [Operation] = []
+    for (offset, index) in bodyIndices.enumerated() {
+      let paragraph = paragraphs[index]
+      if contents[offset] != paragraph.content {
+        operations.append(.setContent(id: paragraph.id, content: contents[offset]))
+      }
+    }
+    if operations.isEmpty {
+      return .rejected(.noChange)
+    }
+    let targetParagraphIndex = bodyIndices[destinationRow - 1]
+    let sourceParagraphIndex = bodyIndices[sourceRow - 1]
+    let caretOffset: Int
+    if model.caret.paragraph == sourceParagraphIndex {
+      caretOffset = min(model.caret.offset, contents[destinationRow - 1].text.count)
+    } else {
+      caretOffset = 0
+    }
+    let caretAfter = ModelPosition(id: paragraphs[targetParagraphIndex].id, offset: caretOffset)
+    return model.run(operations, origin: .command, caretAfter: caretAfter) != nil
+      ? .applied : .rejected(.invalidRange)
+  }
+
+  @discardableResult
+  public static func moveColumn(
+    from sourceColumn: Int,
+    to destinationColumn: Int,
+    inTableAt paragraphIndex: Int,
+    in model: EditorModel,
+    isReadOnly: Bool = false
+  ) -> EditorCommandOutcome {
+    if let rejection = guardEditable(model: model, isReadOnly: isReadOnly) {
+      return .rejected(rejection)
+    }
+    guard paragraphIndex >= 0, paragraphIndex < model.document.count else {
+      return .rejected(.invalidRange)
+    }
+    guard let context = tableContext(in: model, forTableAt: paragraphIndex) else {
+      return .rejected(.unsupportedContext)
+    }
+    guard sourceColumn >= 0, sourceColumn < context.columnCount,
+      destinationColumn >= 0, destinationColumn < context.columnCount
+    else {
+      return .rejected(.invalidRange)
+    }
+    if sourceColumn == destinationColumn {
+      return .rejected(.noChange)
+    }
+    var alignments = context.alignments
+    let movedAlignment = alignments.remove(at: sourceColumn)
+    alignments.insert(movedAlignment, at: destinationColumn)
+    var updatedWidths = context.columnWidths
+    if var widths = updatedWidths {
+      let movedWidth = widths.remove(at: sourceColumn)
+      widths.insert(movedWidth, at: destinationColumn)
+      updatedWidths = widths.contains(where: { $0 != nil }) ? widths : nil
+    }
+    let paragraphs = model.document.paragraphs
+    let isCaretInTable =
+      model.caret.paragraph >= context.startParagraph
+      && model.caret.paragraph <= context.endParagraph
+      && model.caret.paragraph != context.delimiterParagraph
+    let caretParagraphIndex = isCaretInTable ? model.caret.paragraph : context.startParagraph
+    let targetCaretColumn: Int
+    let innerOffset: Int
+    if isCaretInTable, let caretContext = tableContext(in: model, at: model.caret) {
+      let oldCol = caretContext.coordinate.columnIndex
+      innerOffset = offsetWithinCell(
+        in: paragraphs[caretParagraphIndex].content.text, offset: model.caret.offset,
+        column: oldCol)
+      if oldCol == sourceColumn {
+        targetCaretColumn = destinationColumn
+      } else if sourceColumn < destinationColumn, oldCol > sourceColumn,
+        oldCol <= destinationColumn
+      {
+        targetCaretColumn = oldCol - 1
+      } else if destinationColumn < sourceColumn, oldCol >= destinationColumn,
+        oldCol < sourceColumn
+      {
+        targetCaretColumn = oldCol + 1
+      } else {
+        targetCaretColumn = oldCol
+      }
+    } else {
+      targetCaretColumn = destinationColumn
+      innerOffset = 0
+    }
+    var operations: [Operation] = []
+    var caretOffset = 0
+    for index in context.startParagraph...context.endParagraph {
+      let paragraph = paragraphs[index]
+      if index == context.delimiterParagraph {
+        let delimiter = delimiterContent(
+          alignments: alignments,
+          columnWidths: updatedWidths,
+          quote: context.quote,
+          preservingMetadataFrom: paragraph.content)
+        operations.append(.setContent(id: paragraph.id, content: delimiter))
+        continue
+      }
+      var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
+      let movedCell = cells.remove(at: sourceColumn)
+      cells.insert(movedCell, at: destinationColumn)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
+      operations.append(.setContent(id: paragraph.id, content: updated))
+      if index == caretParagraphIndex {
+        caretOffset = cellOffset(
+          in: updated.text, column: targetCaretColumn, innerOffset: innerOffset)
+      }
+    }
+    let caretAfter = ModelPosition(id: paragraphs[caretParagraphIndex].id, offset: caretOffset)
+    return model.run(operations, origin: .command, caretAfter: caretAfter) != nil
+      ? .applied : .rejected(.invalidRange)
+  }
+
+  public static func readCellRect(
+    in model: EditorModel,
+    tableStartParagraph: Int,
+    rowRange: ClosedRange<Int>,
+    columnRange: ClosedRange<Int>
+  ) -> (rows: [[String]], alignments: [TableAlignment], includesHeader: Bool)? {
+    let paragraphs = model.document.paragraphs
+    guard tableStartParagraph >= 0, tableStartParagraph < paragraphs.count,
+      paragraphs[tableStartParagraph].content.block.kind == .tableHeader,
+      let context = tableContext(
+        in: model, at: TextPosition(paragraph: tableStartParagraph, offset: 0))
+    else {
+      return nil
+    }
+    guard rowRange.lowerBound >= 0, rowRange.upperBound < context.rowCount,
+      columnRange.lowerBound >= 0, columnRange.upperBound < context.columnCount
+    else {
+      return nil
+    }
+    var rows: [[String]] = []
+    rows.reserveCapacity(rowRange.count)
+    for rowIndex in rowRange {
+      let paragraph = paragraphs[context.paragraphIndex(forRow: rowIndex)]
+      let cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
+      let values = columnRange.map { col in
+        String(decoding: cells[col].text, as: UTF16.self)
+      }
+      rows.append(values)
+    }
+    let alignments = Array(context.alignments[columnRange])
+    return (rows: rows, alignments: alignments, includesHeader: rowRange.lowerBound == 0)
+  }
+
+  @discardableResult
+  public static func clearCellRect(
+    in model: EditorModel,
+    tableStartParagraph: Int,
+    rowRange: ClosedRange<Int>,
+    columnRange: ClosedRange<Int>,
+    isReadOnly: Bool = false
+  ) -> EditorCommandOutcome {
+    if let rejection = guardEditable(model: model, isReadOnly: isReadOnly) {
+      return .rejected(rejection)
+    }
+    let paragraphs = model.document.paragraphs
+    guard tableStartParagraph >= 0, tableStartParagraph < paragraphs.count else {
+      return .rejected(.invalidRange)
+    }
+    guard paragraphs[tableStartParagraph].content.block.kind == .tableHeader,
+      let context = tableContext(
+        in: model, at: TextPosition(paragraph: tableStartParagraph, offset: 0))
+    else {
+      return .rejected(.unsupportedContext)
+    }
+    guard rowRange.lowerBound >= 0, rowRange.upperBound < context.rowCount,
+      columnRange.lowerBound >= 0, columnRange.upperBound < context.columnCount
+    else {
+      return .rejected(.invalidRange)
+    }
+    var operations: [Operation] = []
+    var caretParagraphID = paragraphs[context.paragraphIndex(forRow: rowRange.lowerBound)].id
+    var caretOffset = 0
+    for rowIndex in rowRange {
+      let paragraphIndex = context.paragraphIndex(forRow: rowIndex)
+      let paragraph = paragraphs[paragraphIndex]
+      var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
+      for col in columnRange {
+        cells[col] = CellData(text: [])
+      }
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
+      if rowIndex == rowRange.lowerBound {
+        caretParagraphID = paragraph.id
+        caretOffset = cellStartOffset(in: updated.text, column: columnRange.lowerBound)
+      }
+      if updated != paragraph.content {
+        operations.append(.setContent(id: paragraph.id, content: updated))
+      }
+    }
+    if operations.isEmpty {
+      return .rejected(.noChange)
+    }
+    let caretAfter = ModelPosition(id: caretParagraphID, offset: caretOffset)
+    return model.run(operations, origin: .command, caretAfter: caretAfter) != nil
+      ? .applied : .rejected(.invalidRange)
   }
 
   public static func readCells(
@@ -272,6 +706,11 @@ public enum EditorTableOperations {
     let removeIndex = context.coordinate.columnIndex
     var alignments = context.alignments
     alignments.remove(at: removeIndex)
+    var updatedWidths = context.columnWidths
+    if var widths = updatedWidths {
+      widths.remove(at: removeIndex)
+      updatedWidths = widths.contains(where: { $0 != nil }) ? widths : nil
+    }
     let targetColumn = min(removeIndex, alignments.count - 1)
     let currentParagraphIndex = context.paragraphIndex(forRow: context.coordinate.rowIndex)
     let paragraphs = model.document.paragraphs
@@ -280,14 +719,18 @@ public enum EditorTableOperations {
     for index in context.startParagraph...context.endParagraph {
       let paragraph = paragraphs[index]
       if index == context.delimiterParagraph {
-        let delimiter = LineContent(
-          block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: context.quote))
+        let delimiter = delimiterContent(
+          alignments: alignments,
+          columnWidths: updatedWidths,
+          quote: context.quote,
+          preservingMetadataFrom: paragraph.content)
         operations.append(.setContent(id: paragraph.id, content: delimiter))
         continue
       }
       var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
       cells.remove(at: removeIndex)
-      let updated = buildRow(cells: cells, block: paragraph.content.block)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
       operations.append(.setContent(id: paragraph.id, content: updated))
       if index == currentParagraphIndex {
         caretOffset = cellStartOffset(in: updated.text, column: targetColumn)
@@ -337,8 +780,11 @@ public enum EditorTableOperations {
     }
     alignments[targetColumn] = alignment
     let delimiterParagraph = model.document.paragraphs[context.delimiterParagraph]
-    let updated = LineContent(
-      block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: context.quote))
+    let updated = delimiterContent(
+      alignments: alignments,
+      columnWidths: context.columnWidths,
+      quote: context.quote,
+      preservingMetadataFrom: delimiterParagraph.content)
     let currentParagraph = model.document.paragraphs[model.caret.paragraph]
     let caretAfter = ModelPosition(id: currentParagraph.id, offset: model.caret.offset)
     return model.run(
@@ -371,13 +817,19 @@ public enum EditorTableOperations {
         operations, origin: .command, caretAfter: ModelPosition(id: first.id, offset: 0)) != nil
         ? .applied : .rejected(.invalidRange)
     }
+    let tableQuote = paragraphs[range.lowerBound].content.block.quote
     let removing = Array(paragraphs[range])
     var operations: [Operation] = [.removeParagraphs(ids: removing.map(\.id))]
-    if range.lowerBound == 0, paragraphs[0].content.hasLeadingBOM {
-      let nextFirst = paragraphs[range.upperBound + 1]
-      var content = nextFirst.content
-      content.hasLeadingBOM = true
-      operations.append(.setContent(id: nextFirst.id, content: content))
+    if let bomOperation = EditorBlockBoundary.leadingBOMTransferOperation(
+      removing: range, in: paragraphs)
+    {
+      operations.append(bomOperation)
+    }
+    if tableQuote == 0,
+      let quoteSeparator = EditorBlockBoundary.postDeleteQuoteSeparatorOperation(
+        removing: range, in: paragraphs, document: model.document)
+    {
+      operations.append(quoteSeparator)
     }
     let caretAfter: ModelPosition
     if range.upperBound + 1 < paragraphs.count {
@@ -779,6 +1231,25 @@ public enum EditorTableOperations {
 
   private static func tableContext(
     in model: EditorModel,
+    forTableAt paragraphIndex: Int
+  ) -> TableContext? {
+    let paragraphs = model.document.paragraphs
+    guard paragraphIndex >= 0, paragraphIndex < paragraphs.count else { return nil }
+    let block = paragraphs[paragraphIndex].content.block
+    if block.kind.isTableCells {
+      return tableContext(in: model, at: TextPosition(paragraph: paragraphIndex, offset: 0))
+    }
+    if case .tableDelimiter = block.kind, paragraphIndex > 0,
+      paragraphs[paragraphIndex - 1].content.block.kind == .tableHeader,
+      paragraphs[paragraphIndex - 1].content.block.quote == block.quote
+    {
+      return tableContext(in: model, at: TextPosition(paragraph: paragraphIndex - 1, offset: 0))
+    }
+    return nil
+  }
+
+  private static func tableContext(
+    in model: EditorModel,
     at position: TextPosition
   ) -> TableContext? {
     let paragraphs = model.document.paragraphs
@@ -828,6 +1299,8 @@ public enum EditorTableOperations {
     let columnCount = max(1, headerColumns)
     var alignments = Array(rawAlignments.prefix(columnCount))
     while alignments.count < columnCount { alignments.append(.none) }
+    let columnWidths = alignedColumnWidths(
+      paragraphs[delimiterIndex].content.block.tableColumnWidths, columnCount: columnCount)
     let isHeader = position.paragraph == startParagraph
     let rowIndex = isHeader ? 0 : position.paragraph - startParagraph - 1
     let rowCount = endParagraph - startParagraph
@@ -849,7 +1322,34 @@ public enum EditorTableOperations {
       endParagraph: endParagraph,
       quote: quote,
       alignments: alignments,
+      columnWidths: columnWidths,
       coordinate: coordinate)
+  }
+
+  private static func alignedColumnWidths(
+    _ rawWidths: [Double?]?,
+    columnCount: Int
+  ) -> [Double?]? {
+    guard let rawWidths, !rawWidths.isEmpty else { return nil }
+    var adjusted = Array(rawWidths.prefix(columnCount))
+    while adjusted.count < columnCount { adjusted.append(nil) }
+    return adjusted.contains(where: { $0 != nil }) ? adjusted : nil
+  }
+
+  private static func delimiterContent(
+    alignments: [TableAlignment],
+    columnWidths: [Double?]?,
+    quote: Int,
+    preservingMetadataFrom source: LineContent
+  ) -> LineContent {
+    var delimiter = LineContent(
+      block: BlockStyle(
+        kind: .tableDelimiter(alignments: alignments),
+        quote: quote,
+        tableColumnWidths: columnWidths))
+    delimiter.hasLeadingBOM = source.hasLeadingBOM
+    delimiter.originalLineEnding = source.originalLineEnding
+    return delimiter
   }
 
   private static func tableParagraphRange(
@@ -895,6 +1395,11 @@ public enum EditorTableOperations {
     let insertIndex = context.coordinate.columnIndex + offset
     var alignments = context.alignments
     alignments.insert(.none, at: insertIndex)
+    var updatedWidths = context.columnWidths
+    if var widths = updatedWidths {
+      widths.insert(nil, at: insertIndex)
+      updatedWidths = widths
+    }
     let currentParagraphIndex = context.paragraphIndex(forRow: context.coordinate.rowIndex)
     let paragraphs = model.document.paragraphs
     var operations: [Operation] = []
@@ -902,14 +1407,18 @@ public enum EditorTableOperations {
     for index in context.startParagraph...context.endParagraph {
       let paragraph = paragraphs[index]
       if index == context.delimiterParagraph {
-        let delimiter = LineContent(
-          block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: context.quote))
+        let delimiter = delimiterContent(
+          alignments: alignments,
+          columnWidths: updatedWidths,
+          quote: context.quote,
+          preservingMetadataFrom: paragraph.content)
         operations.append(.setContent(id: paragraph.id, content: delimiter))
         continue
       }
       var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
       cells.insert(CellData(text: [], spans: []), at: insertIndex)
-      let updated = buildRow(cells: cells, block: paragraph.content.block)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
       operations.append(.setContent(id: paragraph.id, content: updated))
       if index == currentParagraphIndex {
         caretOffset = cellStartOffset(in: updated.text, column: insertIndex)
@@ -938,6 +1447,11 @@ public enum EditorTableOperations {
     }
     var alignments = context.alignments
     alignments.swapAt(sourceColumn, targetColumn)
+    var updatedWidths = context.columnWidths
+    if var widths = updatedWidths {
+      widths.swapAt(sourceColumn, targetColumn)
+      updatedWidths = widths
+    }
     let currentParagraphIndex = context.paragraphIndex(forRow: context.coordinate.rowIndex)
     let paragraphs = model.document.paragraphs
     let innerOffset = offsetWithinCell(
@@ -948,14 +1462,18 @@ public enum EditorTableOperations {
     for index in context.startParagraph...context.endParagraph {
       let paragraph = paragraphs[index]
       if index == context.delimiterParagraph {
-        let delimiter = LineContent(
-          block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: context.quote))
+        let delimiter = delimiterContent(
+          alignments: alignments,
+          columnWidths: updatedWidths,
+          quote: context.quote,
+          preservingMetadataFrom: paragraph.content)
         operations.append(.setContent(id: paragraph.id, content: delimiter))
         continue
       }
       var cells = extractCells(from: paragraph.content, columnCount: context.columnCount)
       cells.swapAt(sourceColumn, targetColumn)
-      let updated = buildRow(cells: cells, block: paragraph.content.block)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
       operations.append(.setContent(id: paragraph.id, content: updated))
       if index == currentParagraphIndex {
         caretOffset = cellOffset(
@@ -998,7 +1516,9 @@ public enum EditorTableOperations {
       bodyRows = matrix[...]
     }
     let headerContent = buildRow(
-      cells: headerCells, block: BlockStyle(kind: .tableHeader, quote: quote))
+      cells: headerCells,
+      block: BlockStyle(kind: .tableHeader, quote: quote),
+      preservingMetadataFrom: isReusingCurrentParagraph ? paragraph.content : nil)
     let delimiterContent = LineContent(
       block: BlockStyle(
         kind: .tableDelimiter(alignments: [TableAlignment](repeating: .none, count: columnCount)),
@@ -1048,12 +1568,18 @@ public enum EditorTableOperations {
     let paragraphs = model.document.paragraphs
     var operations: [Operation] = []
     if additionalColumns > 0 {
+      let delimiterParagraph = paragraphs[context.delimiterParagraph]
       let newAlignments =
         context.alignments + [TableAlignment](repeating: .none, count: additionalColumns)
-      let delimiter = LineContent(
-        block: BlockStyle(kind: .tableDelimiter(alignments: newAlignments), quote: context.quote))
-      operations.append(
-        .setContent(id: paragraphs[context.delimiterParagraph].id, content: delimiter))
+      let newWidths = context.columnWidths.map {
+        $0 + [Double?](repeating: nil, count: additionalColumns)
+      }
+      let delimiter = delimiterContent(
+        alignments: newAlignments,
+        columnWidths: newWidths,
+        quote: context.quote,
+        preservingMetadataFrom: delimiterParagraph.content)
+      operations.append(.setContent(id: delimiterParagraph.id, content: delimiter))
     }
     let anchorParagraph = paragraphs[context.paragraphIndex(forRow: startRow)]
     let anchorParagraphID = anchorParagraph.id
@@ -1074,7 +1600,8 @@ public enum EditorTableOperations {
             sourceRow[offset], newlineMode: newlineMode)
         }
       }
-      let updated = buildRow(cells: cells, block: paragraph.content.block)
+      let updated = buildRow(
+        cells: cells, block: paragraph.content.block, preservingMetadataFrom: paragraph.content)
       if updated != paragraph.content {
         operations.append(.setContent(id: paragraph.id, content: updated))
       }
@@ -1161,24 +1688,7 @@ public enum EditorTableOperations {
     cells.reserveCapacity(columnCount)
     for index in 0..<columnCount {
       if index < ranges.count {
-        let range = ranges[index]
-        let cellText = Array(content.text[range])
-        let cellSpans = content.spans.compactMap { span -> InlineSpan? in
-          let lower = max(span.range.lowerBound, range.lowerBound)
-          let upper = min(span.range.upperBound, range.upperBound)
-          guard lower < upper else { return nil }
-          return InlineSpan((lower - range.lowerBound)..<(upper - range.lowerBound), span.style)
-        }
-        let cellSources = content.inlineSources.compactMap { source -> InlineSourceAnnotation? in
-          guard source.range.lowerBound >= range.lowerBound,
-            source.range.upperBound <= range.upperBound
-          else { return nil }
-          return InlineSourceAnnotation(
-            (source.range.lowerBound - range.lowerBound)..<(source.range.upperBound
-              - range.lowerBound),
-            source: source.source)
-        }
-        cells.append(CellData(text: cellText, spans: cellSpans, inlineSources: cellSources))
+        cells.append(CellData(slice: content.slice(ranges[index])))
       } else {
         cells.append(CellData(text: []))
       }
@@ -1186,10 +1696,17 @@ public enum EditorTableOperations {
     return cells
   }
 
-  private static func buildRow(cells: [CellData], block: BlockStyle) -> LineContent {
+  private static func buildRow(
+    cells: [CellData],
+    block: BlockStyle,
+    preservingMetadataFrom source: LineContent? = nil
+  ) -> LineContent {
     var text: [UInt16] = []
     var spans: [InlineSpan] = []
+    var linkReferences: [LinkReferenceAnnotation] = []
+    var inlineDelimiters: [InlineDelimiterAnnotation] = []
     var inlineSources: [InlineSourceAnnotation] = []
+    var inlineLinkFormats: [InlineLinkFormatAnnotation] = []
     for (index, cell) in cells.enumerated() {
       if index > 0 {
         text.append(TableCellLayout.separator)
@@ -1199,12 +1716,37 @@ public enum EditorTableOperations {
       for span in cell.spans {
         spans.append(InlineSpan(span.range.shifted(by: base), span.style))
       }
-      for source in cell.inlineSources {
+      for reference in cell.linkReferences {
+        linkReferences.append(
+          LinkReferenceAnnotation(reference.range.shifted(by: base), reference.kind))
+      }
+      for delimiter in cell.inlineDelimiters {
+        inlineDelimiters.append(
+          InlineDelimiterAnnotation(delimiter.range.shifted(by: base), delimiter.kind))
+      }
+      for inlineSource in cell.inlineSources {
         inlineSources.append(
-          InlineSourceAnnotation(source.range.shifted(by: base), source: source.source))
+          InlineSourceAnnotation(inlineSource.range.shifted(by: base), source: inlineSource.source))
+      }
+      for linkFormat in cell.inlineLinkFormats {
+        inlineLinkFormats.append(
+          InlineLinkFormatAnnotation(
+            linkFormat.range.shifted(by: base), rawSuffix: linkFormat.rawSuffix))
       }
     }
-    return LineContent(text: text, spans: spans, block: block, inlineSources: inlineSources)
+    var result = LineContent(
+      text: text,
+      spans: spans,
+      block: block,
+      linkReferences: linkReferences,
+      inlineDelimiters: inlineDelimiters,
+      inlineSources: inlineSources,
+      inlineLinkFormats: inlineLinkFormats)
+    if let source {
+      result.hasLeadingBOM = source.hasLeadingBOM
+      result.originalLineEnding = source.originalLineEnding
+    }
+    return result
   }
 
   private static func cellStartOffset(in text: [UInt16], column: Int) -> Int {

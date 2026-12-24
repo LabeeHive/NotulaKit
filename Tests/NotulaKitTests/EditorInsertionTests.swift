@@ -5,8 +5,8 @@ import Testing
 @testable import NotulaMarkdownKit
 
 struct EditorInsertionTests {
-  private static let firstDocID = UUID(uuidString: "00000000-0000-0000-0000-000000000011")!
-  private static let secondDocID = UUID(uuidString: "00000000-0000-0000-0000-000000000012")!
+  private static let firstDocID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11))
+  private static let secondDocID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x12))
 
   @Test func apply_CaretMovedDuringDelay_InsertsAtCapturedAnchorOnly() {
     // Arrange

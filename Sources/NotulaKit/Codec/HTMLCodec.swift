@@ -156,12 +156,30 @@ public struct HTMLCodec: DocumentEncoderProtocol {
         closeLists(downTo: 0)
         let headerCells = cellContents(in: line)
         var alignments: [TableAlignment] = []
+        var columnWidths: [Double?]?
         index += 1
         if index < lines.count, case .tableDelimiter(let parsed) = lines[index].block.kind {
           alignments = parsed
+          columnWidths = lines[index].block.tableColumnWidths
           index += 1
         }
-        output += "<table>\n<thead>\n<tr>\n"
+        output += "<table>\n"
+        if let columnWidths, columnWidths.contains(where: { $0 != nil }) {
+          let columnCount = max(headerCells.count, alignments.count)
+          output += "<colgroup>\n"
+          for col in 0..<columnCount {
+            if col < columnWidths.count, let width = columnWidths[col], width.isFinite, width > 0 {
+              let clamped = max(
+                BlockStyle.minimumTableColumnWidth,
+                min(width, BlockStyle.maximumTableColumnWidth))
+              output += "<col style=\"width:\(Int(clamped.rounded()))px\" />\n"
+            } else {
+              output += "<col />\n"
+            }
+          }
+          output += "</colgroup>\n"
+        }
+        output += "<thead>\n<tr>\n"
         for (col, cell) in headerCells.enumerated() {
           let align = col < alignments.count ? alignAttribute(alignments[col]) : ""
           output += "<th\(align)>\(cell)</th>\n"

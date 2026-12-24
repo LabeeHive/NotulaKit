@@ -10,6 +10,7 @@ public final class NoteDocument {
   private var byID: [Int: Paragraph] = [:]
   private var linkReferenceParagraphIDs: Set<Int> = []
   private var potentialDefinitionParagraphIDs: Set<Int> = []
+  private var bomParagraphIDs: Set<Int> = []
   private var lineLengths = LengthIndex()
   private var isLineLengthStale = true
   let syntaxAdapter: (any DocumentSyntaxAdapterProtocol)?
@@ -44,6 +45,7 @@ public final class NoteDocument {
     for paragraph in paragraphs {
       byID[paragraph.id] = paragraph
       trackReferenceMetadata(for: paragraph)
+      if paragraph.content.hasLeadingBOM { bomParagraphIDs.insert(paragraph.id) }
     }
     renumber(from: 0)
   }
@@ -87,6 +89,10 @@ public final class NoteDocument {
 
   @discardableResult
   public func apply(_ specification: TransactionSpecification) throws -> AppliedTransaction {
+    let enforcesLeadingBOM =
+      specification.origin != .external && specification.origin != .undo
+    let hadLeadingBOM = paragraphs.first?.content.hasLeadingBOM == true
+    var recordedSpecification = specification
     var applied: [AppliedOperation] = []
     var inverse: [Operation] = []
     var needsReferenceRefresh = false
@@ -96,6 +102,35 @@ public final class NoteDocument {
         applied.append(result.applied)
         inverse.append(result.inverse)
         if result.needsReferenceRefresh { needsReferenceRefresh = true }
+      }
+      if enforcesLeadingBOM, !specification.operations.isEmpty, !paragraphs.isEmpty {
+        if hadLeadingBOM, !paragraphs[0].content.hasLeadingBOM {
+          var updated = paragraphs[0].content
+          updated.hasLeadingBOM = true
+          let operation = Operation.setContent(id: paragraphs[0].id, content: updated)
+          let result = try applyOperation(operation)
+          applied.append(result.applied)
+          inverse.append(result.inverse)
+          recordedSpecification.operations.append(operation)
+          if result.needsReferenceRefresh { needsReferenceRefresh = true }
+        }
+        let strayBOMIDs =
+          bomParagraphIDs
+          .compactMap { byID[$0] }
+          .filter { $0.position > 0 }
+          .sorted { $0.position < $1.position }
+          .map(\.id)
+        for id in strayBOMIDs {
+          guard let paragraph = byID[id], paragraph.content.hasLeadingBOM else { continue }
+          var updated = paragraph.content
+          updated.hasLeadingBOM = false
+          let operation = Operation.setContent(id: id, content: updated)
+          let result = try applyOperation(operation)
+          applied.append(result.applied)
+          inverse.append(result.inverse)
+          recordedSpecification.operations.append(operation)
+          if result.needsReferenceRefresh { needsReferenceRefresh = true }
+        }
       }
     } catch {
       for operation in inverse.reversed() {
@@ -111,7 +146,7 @@ public final class NoteDocument {
       refreshLinkReferences()
     }
     return AppliedTransaction(
-      specification: specification, applied: applied, inverse: inverse.reversed())
+      specification: recordedSpecification, applied: applied, inverse: inverse.reversed())
   }
 
   func normalizeTableRow(_ content: LineContent, columnCount: Int) -> LineContent {
@@ -120,7 +155,10 @@ public final class NoteDocument {
   }
 
   func demoteTableLine(_ content: LineContent) -> LineContent {
-    syntaxAdapter?.demoteTableLine(content) ?? StructureRules.demoted(content)
+    var result = syntaxAdapter?.demoteTableLine(content) ?? StructureRules.demoted(content)
+    result.hasLeadingBOM = content.hasLeadingBOM
+    result.originalLineEnding = content.originalLineEnding
+    return result
   }
 
   func stripUnresolvedLinkReferences(in lines: [LineContent]) -> [LineContent] {
@@ -279,9 +317,14 @@ public final class NoteDocument {
       }
       let previous = first > 0 ? paragraphs[first - 1] : nil
       let next = last + 1 < paragraphs.count ? paragraphs[last + 1] : nil
-      let landing =
-        next.map { ModelPosition(id: $0.id, offset: 0) }
-        ?? ModelPosition(id: previous!.id, offset: previous!.length)
+      let landing: ModelPosition
+      if let next {
+        landing = ModelPosition(id: next.id, offset: 0)
+      } else if let previous {
+        landing = ModelPosition(id: previous.id, offset: previous.length)
+      } else {
+        throw ModelError("removeParagraphs: the document must keep a paragraph")
+      }
       removeAt(first, ids.count)
       let needsRefresh =
         removedDefinition || hasFollowingDefinitionCandidate(after: first - 1)
@@ -321,6 +364,11 @@ public final class NoteDocument {
     let block = paragraph.content.block
     let wasBreakingList = paragraph.content.isBreakingListContext
     change(&paragraph.content)
+    if paragraph.content.hasLeadingBOM {
+      bomParagraphIDs.insert(paragraph.id)
+    } else {
+      bomParagraphIDs.remove(paragraph.id)
+    }
     paragraph.version += 1
     contentVersion += 1
     if paragraph.content.block != block || isFenceBlock(paragraph.content.block.kind)
@@ -351,6 +399,7 @@ public final class NoteDocument {
     for paragraph in added {
       byID[paragraph.id] = paragraph
       trackReferenceMetadata(for: paragraph)
+      if paragraph.content.hasLeadingBOM { bomParagraphIDs.insert(paragraph.id) }
     }
     renumber(from: index)
     isLineLengthStale = true
@@ -364,6 +413,7 @@ public final class NoteDocument {
       byID[paragraph.id] = nil
       linkReferenceParagraphIDs.remove(paragraph.id)
       potentialDefinitionParagraphIDs.remove(paragraph.id)
+      bomParagraphIDs.remove(paragraph.id)
     }
     paragraphs.removeSubrange(index..<(index + count))
     renumber(from: index)
@@ -439,7 +489,7 @@ public final class NoteDocument {
   }
 
   private func requireUnused(_ id: Int) throws {
-    if byID[id] != nil { throw ModelError("id \(id) is in use") }
+    guard byID[id] == nil else { throw ModelError("id \(id) is in use") }
     if id >= nextID { nextID = id + 1 }
   }
 }

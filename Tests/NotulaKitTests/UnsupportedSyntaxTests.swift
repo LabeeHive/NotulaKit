@@ -30,9 +30,9 @@ struct UnsupportedSyntaxTests {
   ]
 
   @Test(arguments: samples.map(\.0))
-  func probe_UnsupportedSyntax_KeepsBytes(name: String) {
+  func probe_UnsupportedSyntax_KeepsBytes(name: String) throws {
     // Arrange
-    let source = Self.samples.first { $0.0 == name }!.1
+    let source = try #require(Self.samples.first { $0.0 == name }).1
     let model = EditorModel(markdown: source)
 
     // Act

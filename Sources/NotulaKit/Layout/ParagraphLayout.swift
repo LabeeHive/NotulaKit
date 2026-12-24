@@ -21,6 +21,17 @@ public final class ParagraphLayout {
     case singleLine(String)
   }
 
+  enum CodeFencePresentation: Equatable {
+    case raw
+    case languageLabel
+    case hidden
+  }
+
+  package struct MarkedUnderlineSegment: Equatable, Sendable {
+    package var rect: CGRect
+    package var isSelected: Bool
+  }
+
   package struct InlineMathToken {
     package var range: Range<Int>
     package var latex: String
@@ -80,6 +91,10 @@ public final class ParagraphLayout {
   let highlightRanges: [Range<Int>]
   let strikeRanges: [Range<Int>]
   let codeHighlightBackgrounds: [CodeHighlightBackground]
+  let markedDisplayRange: Range<Int>?
+  let markedSelectedDisplayRange: Range<Int>?
+  let markedUnderlineOffset: CGFloat
+  let markedUnderlineThickness: CGFloat
   let length: Int
   let width: CGFloat
   let theme: NoteTheme
@@ -94,8 +109,11 @@ public final class ParagraphLayout {
   let inlineMathItems: [InlineMathItem]
   private let wrappedTable: WrappedTableLayout?
   private let edges: BlockEdges
+  private let markerBaselineOffset: CGFloat
+  private let isCodeFenceHidden: Bool
 
   public var lineCount: Int { lines.count }
+  var isStackedTable: Bool { wrappedTable?.isStacked == true }
 
   convenience init(
     units: [UInt16], content: LineContent, marked: MarkedText?, width: CGFloat, theme: NoteTheme,
@@ -130,7 +148,10 @@ public final class ParagraphLayout {
     attachmentDescriptor: AttachmentDescriptor? = nil,
     attachmentProvider: (any AttachmentProviderProtocol)?,
     displayMathRole: DisplayMathRole? = nil,
-    mathRenderer: (any MathRendererProtocol)?
+    mathRenderer: (any MathRendererProtocol)?,
+    isHorizontalScrollEnabled: Bool = false,
+    isBlankLineCompact: Bool = false,
+    codeFencePresentation: CodeFencePresentation = .raw
   ) {
     self.isCollapsed = isCollapsed
     self.edges = edges
@@ -156,10 +177,16 @@ public final class ParagraphLayout {
       inset = 0
       spacingBefore = 0
       decoration = .none
+      markerBaselineOffset = 0
+      isCodeFenceHidden = false
       codeRanges = []
       highlightRanges = []
       strikeRanges = []
       codeHighlightBackgrounds = []
+      markedDisplayRange = nil
+      markedSelectedDisplayRange = nil
+      markedUnderlineOffset = 0
+      markedUnderlineThickness = 0
       displayMath = nil
       inlineMathItems = []
       lines = [Line(line: nil, range: 0..<0, top: 0, baseline: 0, height: 0)]
@@ -171,6 +198,9 @@ public final class ParagraphLayout {
     self.theme = theme
     self.width = width
     let block = content.block
+    let isCodeFenceHidden = block.kind.isFence && codeFencePresentation == .hidden
+    let isCodeFenceLanguageLabel = block.kind.isFence && codeFencePresentation == .languageLabel
+    self.isCodeFenceHidden = isCodeFenceHidden
     let tableBreakTransform =
       block.kind.isTableCells && offsetMap.isIdentity
       ? Self.transformTableCellBreaks(units: units, content: content, marked: marked)
@@ -180,7 +210,12 @@ public final class ParagraphLayout {
     let hasCellLineBreaks = !(tableBreakTransform?.breakRanges.isEmpty ?? true)
     self.offsetMap = resolvedOffsetMap
     length = units.count
-    let spec = BlockMetricsSpec(block: block, theme: theme, edges: edges)
+    let spec = BlockMetricsSpec(
+      block: block, theme: theme, edges: edges,
+      isEmptyLine: displayUnits.isEmpty && marked == nil,
+      isBlankLineCompact: isBlankLineCompact,
+      isCodeFenceHidden: isCodeFenceHidden,
+      isCodeFenceLanguageLabel: isCodeFenceLanguageLabel)
     quoteDepth = block.quote
     let quoteInset = spec.quoteInset
     let bodySize = spec.fontSize
@@ -188,7 +223,8 @@ public final class ParagraphLayout {
     wrappedTable = naturalTable.flatMap {
       WrappedTableLayout(
         table: $0, availableWidth: width - quoteInset, bodySize: bodySize,
-        hasHardBreaks: hasCellLineBreaks)
+        hasHardBreaks: hasCellLineBreaks,
+        isHorizontalScrollEnabled: isHorizontalScrollEnabled)
     }
     self.table = wrappedTable?.geometry ?? naturalTable
     let isBaseBold = spec.isBold
@@ -196,6 +232,7 @@ public final class ParagraphLayout {
     let isMono = spec.isMono
     var decoration = Decoration.none
     var listInset: CGFloat = 0
+    var markerBaselineOffset: CGFloat = 0
     isCode = spec.isCode
     switch block.kind {
     case .bullet(_, let task), .ordered(_, _, let task):
@@ -205,8 +242,9 @@ public final class ParagraphLayout {
         ? listContinuationInset
         : Self.listItemInset(
           for: block, displayNumber: displayNumber, theme: theme, fonts: fonts)
+      let markerSize = min(max(theme.bodySize * theme.listMarkerScale, 1), 512)
       let markerFont = Self.resolvedFont(
-        size: theme.bodySize, bold: false, italic: false, mono: false, theme: theme, fonts: fonts)
+        size: markerSize, bold: false, italic: false, mono: false, theme: theme, fonts: fonts)
       if let task {
         let box = CGRect(x: quoteInset + listInset - 20, y: 0, width: 13, height: 13)
         decoration = .checkbox(box, checked: task == .done)
@@ -218,11 +256,12 @@ public final class ParagraphLayout {
         } else {
           markerText = ["•", "◦", "▪︎"][block.depth % 3]
         }
+        let markerColor = theme.listMarkerColor ?? theme.secondaryColor
         let attributed = NSAttributedString(
           string: markerText,
           attributes: [
             kCTFontAttributeName as NSAttributedString.Key: markerFont,
-            kCTForegroundColorAttributeName as NSAttributedString.Key: theme.secondaryColor,
+            kCTForegroundColorAttributeName as NSAttributedString.Key: markerColor,
           ])
         let line = CTLineCreateWithAttributedString(attributed)
         let markerWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
@@ -230,21 +269,33 @@ public final class ParagraphLayout {
         if case .ordered = block.kind {
           markerX = listInset - markerWidth - 6
         } else {
-          markerX = depthInset + 8.5 - markerWidth / 2
+          let bulletSlot = listInset - depthInset
+          if theme.listMarkerScale == 1.0 {
+            markerX = depthInset + 8.5 - markerWidth / 2
+          } else {
+            markerX = depthInset + max(0, (bulletSlot - 6 - markerWidth) / 2)
+            let bodyFont = Self.resolvedFont(
+              size: theme.bodySize, bold: false, italic: false, mono: false, theme: theme,
+              fonts: fonts)
+            markerBaselineOffset =
+              (CTFontGetCapHeight(markerFont) - CTFontGetCapHeight(bodyFont)) / 2
+          }
         }
         decoration = .marker(line, x: quoteInset + markerX)
       }
     case .fence(let marker):
-      let attributed = NSAttributedString(
-        string: marker,
-        attributes: [
-          kCTFontAttributeName as NSAttributedString.Key: Self.resolvedFont(
-            size: bodySize, bold: false, italic: false, mono: true, theme: theme, fonts: fonts),
-          kCTForegroundColorAttributeName as NSAttributedString.Key: theme.secondaryColor,
-        ])
-      let line = CTLineCreateWithAttributedString(attributed)
-      decoration = .fence(line)
-      listInset = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) + 6
+      if !isCodeFenceHidden && !isCodeFenceLanguageLabel {
+        let attributed = NSAttributedString(
+          string: marker,
+          attributes: [
+            kCTFontAttributeName as NSAttributedString.Key: Self.resolvedFont(
+              size: bodySize, bold: false, italic: false, mono: true, theme: theme, fonts: fonts),
+            kCTForegroundColorAttributeName as NSAttributedString.Key: theme.secondaryColor,
+          ])
+        let line = CTLineCreateWithAttributedString(attributed)
+        decoration = .fence(line)
+        listInset = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) + 6
+      }
     case .rule:
       decoration = .rule
     case .attachment:
@@ -283,7 +334,9 @@ public final class ParagraphLayout {
     let styled = Self.styled(
       units: units, displayUnits: displayUnits, offsetMap: resolvedOffsetMap, content: content,
       marked: marked, theme: theme, fonts: fonts, codeLanguage: codeLanguage,
-      codeHighlighter: codeHighlighter, codeHighlightSpans: codeHighlightSpans)
+      codeHighlighter: codeHighlighter, codeHighlightSpans: codeHighlightSpans,
+      isCodeFenceHidden: isCodeFenceHidden,
+      isCodeFenceLanguageLabel: isCodeFenceLanguageLabel)
     let attributed = styled.string
     var shift: CGFloat = 0
     if let table = self.table, wrappedTable == nil, block.kind.isTableCells {
@@ -302,28 +355,64 @@ public final class ParagraphLayout {
     inset = quoteInset + listInset + shift
     spacingBefore = spacing
     self.decoration = decoration
+    self.markerBaselineOffset = markerBaselineOffset
 
     let baseFont = Self.resolvedFont(
-      size: bodySize, bold: isBaseBold, italic: false, mono: isMono, theme: theme, fonts: fonts)
+      size: bodySize, bold: isBaseBold, italic: false, mono: isMono, weight: spec.fontWeight,
+      theme: theme, fonts: fonts)
+    if let marked {
+      let mappedRange = resolvedOffsetMap.modelToDisplay(
+        marked.offset..<(marked.offset + marked.units.count))
+      let lower = max(0, min(mappedRange.lowerBound, displayUnits.count))
+      let upper = max(lower, min(mappedRange.upperBound, displayUnits.count))
+      markedDisplayRange = lower < upper ? lower..<upper : nil
+      if !marked.selected.isEmpty {
+        let mappedSelected = resolvedOffsetMap.modelToDisplay(
+          (marked.offset + marked.selected.lowerBound)..<(marked.offset
+            + marked.selected.upperBound))
+        let selectedLower = max(0, min(mappedSelected.lowerBound, displayUnits.count))
+        let selectedUpper = max(selectedLower, min(mappedSelected.upperBound, displayUnits.count))
+        markedSelectedDisplayRange =
+          selectedLower < selectedUpper ? selectedLower..<selectedUpper : nil
+      } else {
+        markedSelectedDisplayRange = nil
+      }
+      let rawUnderlinePosition = CTFontGetUnderlinePosition(baseFont)
+      let rawUnderlineThickness = CTFontGetUnderlineThickness(baseFont)
+      markedUnderlineOffset =
+        rawUnderlinePosition.isFinite ? max(1, -rawUnderlinePosition) : 2
+      markedUnderlineThickness =
+        rawUnderlineThickness.isFinite ? max(0.75, rawUnderlineThickness) : 1
+    } else {
+      markedDisplayRange = nil
+      markedSelectedDisplayRange = nil
+      markedUnderlineOffset = 0
+      markedUnderlineThickness = 0
+    }
     if let table = self.table, wrappedTable == nil {
       var tabs = table.tabStops(shift: shift) as CFArray
       let interval: CGFloat = 10_000
-      let style = withUnsafeBytes(of: &tabs) { tabsPointer in
+      let style: CTParagraphStyle? = withUnsafeBytes(of: &tabs) { tabsPointer in
         withUnsafeBytes(of: interval) { intervalPointer in
+          guard let tabsBase = tabsPointer.baseAddress,
+            let intervalBase = intervalPointer.baseAddress
+          else { return nil }
           let settings = [
             CTParagraphStyleSetting(
               spec: .tabStops, valueSize: MemoryLayout<CFArray>.size,
-              value: tabsPointer.baseAddress!),
+              value: tabsBase),
             CTParagraphStyleSetting(
               spec: .defaultTabInterval, valueSize: MemoryLayout<CGFloat>.size,
-              value: intervalPointer.baseAddress!),
+              value: intervalBase),
           ]
           return CTParagraphStyleCreate(settings, settings.count)
         }
       }
-      attributed.addAttribute(
-        kCTParagraphStyleAttributeName as NSAttributedString.Key, value: style,
-        range: NSRange(location: 0, length: attributed.length))
+      if let style {
+        attributed.addAttribute(
+          kCTParagraphStyleAttributeName as NSAttributedString.Key, value: style,
+          range: NSRange(location: 0, length: attributed.length))
+      }
     }
     codeRanges = styled.codes
     highlightRanges = styled.highlights
@@ -414,10 +503,18 @@ public final class ParagraphLayout {
       built.append(
         Line(line: nil, range: 0..<0, top: y, baseline: y + boxHeight / 2, height: boxHeight))
       y += boxHeight
+    } else if isCodeFenceHidden {
+      let height = spec.fixedHeight ?? BlockMetricsSpec.collapsedCodeFenceHeight
+      built.append(Line(line: nil, range: 0..<0, top: y, baseline: y + height, height: height))
+      y += height
     } else if displayUnits.isEmpty || block.kind == .rule {
       let height = spec.fixedHeight ?? ceil(ascent + descent + lineGap)
+      let baseline =
+        spec.fixedHeight != nil
+        ? y + max(0, (height + ascent - descent) / 2)
+        : y + lineGap / 2 + ascent
       built.append(
-        Line(line: nil, range: 0..<0, top: y, baseline: y + lineGap / 2 + ascent, height: height))
+        Line(line: nil, range: 0..<0, top: y, baseline: baseline, height: height))
       y += height
     } else {
       let typesetter = CTTypesetterCreateWithAttributedString(attributed)
@@ -473,14 +570,24 @@ public final class ParagraphLayout {
     for block: BlockStyle, displayNumber: Int?, theme: NoteTheme, fonts: FontSet
   ) -> CGFloat {
     let depth = CGFloat(block.depth) * 20
-    guard case .ordered(let number, let delimiter, _) = block.kind else {
-      return depth + 22
-    }
+    let markerSize = min(max(theme.bodySize * theme.listMarkerScale, 1), 512)
     let markerFont = resolvedFont(
-      size: theme.bodySize, bold: false, italic: false, mono: false, theme: theme, fonts: fonts)
-    let digits = String(displayNumber ?? number).utf8.count
-    return depth
-      + max(22, fonts.numberWidth(digits: digits, delimiter: delimiter, font: markerFont) + 8)
+      size: markerSize, bold: false, italic: false, mono: false, theme: theme, fonts: fonts)
+    if case .ordered(let number, let delimiter, _) = block.kind {
+      let digits = String(displayNumber ?? number).utf8.count
+      return depth
+        + max(22, fonts.numberWidth(digits: digits, delimiter: delimiter, font: markerFont) + 8)
+    }
+    if case .bullet(_, let task) = block.kind, task == nil, theme.listMarkerScale != 1.0 {
+      let markerText = ["•", "◦", "▪︎"][block.depth % 3]
+      let line = CTLineCreateWithAttributedString(
+        NSAttributedString(
+          string: markerText,
+          attributes: [kCTFontAttributeName as NSAttributedString.Key: markerFont]))
+      let markerWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+      return depth + max(22, ceil(markerWidth) + 10)
+    }
+    return depth + 22
   }
 
   static func styled(
@@ -633,15 +740,47 @@ public final class ParagraphLayout {
   // MARK: Drawing
 
   func draw(in context: CGContext, origin: CGPoint, fullWidth: CGFloat) {
-    if isCollapsed { return }
+    draw(in: context, origin: origin, fullWidth: fullWidth, horizontalScrollOffset: 0)
+  }
+
+  func draw(
+    in context: CGContext, origin: CGPoint, fullWidth: CGFloat, horizontalScrollOffset: CGFloat
+  ) {
+    guard !isCollapsed else { return }
     if let alert, quoteDepth > 0 {
       context.setFillColor(theme.alertColor(alert).copy(alpha: 0.07) ?? theme.codeBackground)
       context.fill(CGRect(x: origin.x, y: origin.y, width: fullWidth, height: height))
     }
     for level in 0..<quoteDepth {
-      context.setFillColor(level == 0 && alert != nil ? theme.alertColor(alert!) : theme.quoteBar)
+      let barColor =
+        if level == 0, let alert {
+          theme.alertColor(alert)
+        } else {
+          theme.quoteBar
+        }
+      context.setFillColor(barColor)
       context.fill(
         CGRect(x: origin.x + CGFloat(level) * 14, y: origin.y, width: 3, height: height))
+    }
+    var isTableClipped = false
+    if let table, tableKind != nil {
+      let quoteInset = CGFloat(quoteDepth) * 14
+      let availableTableWidth = max(0, fullWidth - quoteInset)
+      if table.totalWidth > availableTableWidth {
+        let clampedScroll = max(
+          0, min(horizontalScrollOffset, table.totalWidth - availableTableWidth))
+        context.saveGState()
+        context.clip(
+          to: CGRect(
+            x: origin.x + quoteInset, y: origin.y, width: availableTableWidth, height: height))
+        context.translateBy(x: -clampedScroll, y: 0)
+        isTableClipped = true
+      }
+    }
+    defer {
+      if isTableClipped {
+        context.restoreGState()
+      }
     }
     if let table, let tableKind {
       let left = origin.x + CGFloat(quoteDepth) * 14
@@ -672,22 +811,30 @@ public final class ParagraphLayout {
       context.setFillColor(theme.codeBackground)
       let x = origin.x + CGFloat(quoteDepth) * 14
       let rect = CGRect(x: x, y: origin.y, width: fullWidth - x + origin.x, height: height)
-      if edges.contains(.startsCode) || edges.contains(.endsCode) {
-        let radius: CGFloat = 6
-        var rounded = rect
-        if !edges.contains(.startsCode) {
-          rounded.origin.y -= radius
-          rounded.size.height += radius
+      if rect.width > 0, rect.height > 0 {
+        if edges.contains(.startsCode) || edges.contains(.endsCode) {
+          let baseRadius: CGFloat = 6
+          var rounded = rect
+          if !edges.contains(.startsCode) {
+            rounded.origin.y -= baseRadius
+            rounded.size.height += baseRadius
+          }
+          if !edges.contains(.endsCode) { rounded.size.height += baseRadius }
+          let radius = min(baseRadius, rounded.width / 2, rounded.height / 2)
+          if radius > 0 {
+            context.saveGState()
+            context.clip(to: rect)
+            context.addPath(
+              CGPath(
+                roundedRect: rounded, cornerWidth: radius, cornerHeight: radius, transform: nil))
+            context.fillPath()
+            context.restoreGState()
+          } else {
+            context.fill(rect)
+          }
+        } else {
+          context.fill(rect)
         }
-        if !edges.contains(.endsCode) { rounded.size.height += radius }
-        context.saveGState()
-        context.clip(to: rect)
-        context.addPath(
-          CGPath(roundedRect: rounded, cornerWidth: radius, cornerHeight: radius, transform: nil))
-        context.fillPath()
-        context.restoreGState()
-      } else {
-        context.fill(rect)
       }
     }
     for background in codeHighlightBackgrounds where background.color.alpha > 0 {
@@ -730,7 +877,8 @@ public final class ParagraphLayout {
       break
     case .marker(let line, let x):
       context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-      context.textPosition = CGPoint(x: origin.x + x, y: origin.y + first.baseline)
+      context.textPosition = CGPoint(
+        x: origin.x + x, y: origin.y + first.baseline + markerBaselineOffset)
       CTLineDraw(line, context)
     case .checkbox(let box, let checked):
       let rect = checkboxFrame(box).offsetBy(dx: origin.x, dy: origin.y)
@@ -789,12 +937,15 @@ public final class ParagraphLayout {
         displayMath, in: context, origin: origin, fullWidth: fullWidth, renderer: mathRenderer)
       return
     }
-    context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-    for line in lines {
-      guard let ctLine = line.line else { continue }
-      context.textPosition = CGPoint(x: origin.x + inset + line.x, y: origin.y + line.baseline)
-      CTLineDraw(ctLine, context)
+    if !isCodeFenceHidden {
+      context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+      for line in lines {
+        guard let ctLine = line.line else { continue }
+        context.textPosition = CGPoint(x: origin.x + inset + line.x, y: origin.y + line.baseline)
+        CTLineDraw(ctLine, context)
+      }
     }
+    drawMarkedUnderlines(in: context, origin: origin)
     if !inlineMathItems.isEmpty, let mathRenderer {
       for item in inlineMathItems {
         guard let line = lines.first(where: { $0.range.contains(item.range.lowerBound) }) else {
@@ -860,6 +1011,49 @@ public final class ParagraphLayout {
       return checkboxFrame(box).insetBy(dx: -4, dy: -4)
     }
     return nil
+  }
+
+  package func markedUnderlineSegments(origin: CGPoint = .zero) -> [MarkedUnderlineSegment] {
+    guard let markedDisplayRange, !markedDisplayRange.isEmpty, markedUnderlineThickness > 0 else {
+      return []
+    }
+    var segments: [MarkedUnderlineSegment] = []
+    let regularThickness = markedUnderlineThickness
+    let selectedThickness = max(markedUnderlineThickness * 2, 1.8)
+    let selectedRange = markedSelectedDisplayRange
+
+    func appendSegments(for displayRange: Range<Int>, isSelected: Bool) {
+      guard displayRange.lowerBound < displayRange.upperBound else { return }
+      let thickness = isSelected ? selectedThickness : regularThickness
+      for line in lines {
+        let lower = max(displayRange.lowerBound, line.range.lowerBound)
+        let upper = min(displayRange.upperBound, line.range.upperBound)
+        guard lower < upper else { continue }
+        let x0 = origin.x + inset + displayXOffset(lower, in: line)
+        let x1 = origin.x + inset + displayXOffset(upper, in: line)
+        let minX = min(x0, x1)
+        let maxX = max(x0, x1)
+        guard maxX > minX else { continue }
+        let y = origin.y + line.baseline + markedUnderlineOffset - thickness / 2
+        segments.append(
+          MarkedUnderlineSegment(
+            rect: CGRect(x: minX, y: y, width: maxX - minX, height: thickness),
+            isSelected: isSelected))
+      }
+    }
+
+    if let selectedRange,
+      let clampedLower = Optional(max(markedDisplayRange.lowerBound, selectedRange.lowerBound)),
+      let clampedUpper = Optional(min(markedDisplayRange.upperBound, selectedRange.upperBound)),
+      clampedLower < clampedUpper
+    {
+      appendSegments(for: markedDisplayRange.lowerBound..<clampedLower, isSelected: false)
+      appendSegments(for: clampedLower..<clampedUpper, isSelected: true)
+      appendSegments(for: clampedUpper..<markedDisplayRange.upperBound, isSelected: false)
+    } else {
+      appendSegments(for: markedDisplayRange, isSelected: false)
+    }
+    return segments
   }
 
   public func link(at offset: Int, spans: [InlineSpan]) -> String? {
@@ -1099,32 +1293,51 @@ public final class ParagraphLayout {
     return backslashes % 2 == 1
   }
 
+  private func drawMarkedUnderlines(in context: CGContext, origin: CGPoint) {
+    let segments = markedUnderlineSegments(origin: origin)
+    guard !segments.isEmpty else { return }
+    let baseColor = theme.markedUnderline
+    let regularColor =
+      baseColor.copy(alpha: baseColor.alpha * 0.65) ?? baseColor
+    for segment in segments {
+      context.setFillColor(segment.isSelected ? baseColor : regularColor)
+      context.fill(segment.rect)
+    }
+  }
+
   private static func resolvedFont(
-    size: CGFloat, bold: Bool, italic: Bool, mono: Bool, theme: NoteTheme, fonts: FontSet
+    size: CGFloat, bold: Bool, italic: Bool, mono: Bool,
+    weight: NoteThemeFontWeight? = nil, theme: NoteTheme, fonts: FontSet
   ) -> CTFont {
     let requestedFamily = mono ? theme.monospaceFontFamily : theme.fontFamily
     if let requestedFamily,
       let custom = fonts.customFont(
-        family: requestedFamily, size: mono ? size * 0.92 : size, bold: bold, italic: italic)
+        family: requestedFamily, size: mono ? size * 0.92 : size, bold: bold, italic: italic,
+        weight: weight)
     {
       return custom
     }
-    return fonts.font(size: size, bold: bold, italic: italic, mono: mono)
+    return fonts.font(size: size, bold: bold, italic: italic, mono: mono, weight: weight)
   }
 
   private static func styled(
     units: [UInt16], displayUnits: [UInt16], offsetMap: OffsetMap, content: LineContent,
     marked: MarkedText?, theme: NoteTheme, fonts: FontSet,
     codeLanguage: String = "", codeHighlighter: (any CodeHighlighterProtocol)?,
-    codeHighlightSpans: [CodeHighlightSpan]? = nil
+    codeHighlightSpans: [CodeHighlightSpan]? = nil,
+    isCodeFenceHidden: Bool = false,
+    isCodeFenceLanguageLabel: Bool = false
   ) -> StyledContent {
-    let spec = BlockMetricsSpec(block: content.block, theme: theme)
+    let spec = BlockMetricsSpec(
+      block: content.block, theme: theme,
+      isCodeFenceHidden: isCodeFenceHidden,
+      isCodeFenceLanguageLabel: isCodeFenceLanguageLabel)
     let attributed = NSMutableAttributedString(
       string: String(decoding: displayUnits, as: UTF16.self))
     let full = NSRange(location: 0, length: attributed.length)
     let baseFont = Self.resolvedFont(
-      size: spec.fontSize, bold: spec.isBold, italic: false, mono: spec.isMono, theme: theme,
-      fonts: fonts)
+      size: spec.fontSize, bold: spec.isBold, italic: false, mono: spec.isMono,
+      weight: spec.fontWeight, theme: theme, fonts: fonts)
     attributed.addAttribute(
       kCTFontAttributeName as NSAttributedString.Key, value: baseFont, range: full)
     attributed.addAttribute(
@@ -1157,20 +1370,30 @@ public final class ParagraphLayout {
         let active = displaySpans.filter { $0.range.lowerBound <= a && b <= $0.range.upperBound }
         if active.isEmpty { continue }
         let styles = Set(active.map(\.style))
+        let hasInlineBold = styles.contains(.bold)
+        let resolvedWeight: NoteThemeFontWeight? =
+          hasInlineBold ? nil : spec.fontWeight
         let font = Self.resolvedFont(
-          size: spec.fontSize, bold: spec.isBold || styles.contains(.bold),
-          italic: styles.contains(.italic), mono: styles.contains(.code), theme: theme,
-          fonts: fonts)
+          size: spec.fontSize, bold: spec.isBold || hasInlineBold,
+          italic: styles.contains(.italic), mono: styles.contains(.code),
+          weight: resolvedWeight, theme: theme, fonts: fonts)
         let range = NSRange(location: a, length: b - a)
         attributed.addAttribute(
           kCTFontAttributeName as NSAttributedString.Key, value: font, range: range)
-        if styles.contains(where: { if case .link = $0 { true } else { false } }) {
+        let isLink = styles.contains(where: { if case .link = $0 { true } else { false } })
+        if isLink {
           attributed.addAttribute(
             kCTForegroundColorAttributeName as NSAttributedString.Key, value: theme.linkColor,
             range: range)
+          if theme.showsLinkUnderline {
+            attributed.addAttribute(
+              kCTUnderlineStyleAttributeName as NSAttributedString.Key,
+              value: CTUnderlineStyle.single.rawValue, range: range)
+          }
+        } else if styles.contains(.code), let inlineCodeColor = theme.inlineCodeTextColor {
           attributed.addAttribute(
-            kCTUnderlineStyleAttributeName as NSAttributedString.Key,
-            value: CTUnderlineStyle.single.rawValue, range: range)
+            kCTForegroundColorAttributeName as NSAttributedString.Key, value: inlineCodeColor,
+            range: range)
         }
       }
       codes = spans.filter { $0.style == .code }.map(\.range)
@@ -1230,31 +1453,6 @@ public final class ParagraphLayout {
           attributed.addAttribute(
             kCTFontAttributeName as NSAttributedString.Key, value: font,
             range: NSRange(location: a, length: b - a))
-        }
-      }
-    }
-    if let marked {
-      let markedRange = offsetMap.modelToDisplay(
-        marked.offset..<(marked.offset + marked.units.count))
-      let markedLower = max(0, min(markedRange.lowerBound, displayUnits.count))
-      let markedUpper = max(markedLower, min(markedRange.upperBound, displayUnits.count))
-      if markedLower < markedUpper {
-        attributed.addAttribute(
-          kCTUnderlineStyleAttributeName as NSAttributedString.Key,
-          value: CTUnderlineStyle.single.rawValue,
-          range: NSRange(location: markedLower, length: markedUpper - markedLower))
-      }
-      if !marked.selected.isEmpty {
-        let selectedRange = offsetMap.modelToDisplay(
-          (marked.offset + marked.selected.lowerBound)..<(marked.offset
-            + marked.selected.upperBound))
-        let selectedLower = max(0, min(selectedRange.lowerBound, displayUnits.count))
-        let selectedUpper = max(selectedLower, min(selectedRange.upperBound, displayUnits.count))
-        if selectedLower < selectedUpper {
-          attributed.addAttribute(
-            kCTUnderlineStyleAttributeName as NSAttributedString.Key,
-            value: CTUnderlineStyle.thick.rawValue,
-            range: NSRange(location: selectedLower, length: selectedUpper - selectedLower))
         }
       }
     }

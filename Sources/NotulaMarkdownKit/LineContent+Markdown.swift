@@ -72,7 +72,7 @@ extension LineContent {
   }
 
   private mutating func reduceToRepresentable(references: LinkReferenceTable) {
-    if spans.isEmpty || block.kind.isVerbatim { return }
+    guard !spans.isEmpty, !block.kind.isVerbatim else { return }
     if MarkdownLine.printBody(self, references: references) != nil { return }
     let shrunk = spans.compactMap { span -> InlineSpan? in
       guard span.style.shouldAvoidEdgeWhitespace else { return span }

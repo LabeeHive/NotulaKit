@@ -4,7 +4,7 @@ import NotulaMarkdownKit
 import QuartzCore
 
 @MainActor
-package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
+package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   NSUserInterfaceValidations
 {
   private struct ActiveResizeDrag {
@@ -15,19 +15,49 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     var currentWidth: CGFloat
   }
 
-  static let exportDelay: TimeInterval = 0.15
+  private struct ActiveTableColumnResizeDrag {
+    let tableStartParagraph: Int
+    let headerParagraphID: Int
+    let columnIndex: Int
+    let startPoint: CGPoint
+    let initialWidth: CGFloat
+    var currentWidth: CGFloat
+  }
+
+  private struct ActiveTableReorderDrag {
+    enum Axis {
+      case row
+      case column
+    }
+
+    let axis: Axis
+    let tableStartParagraph: Int
+    let sourceIndex: Int
+    let startPoint: CGPoint
+    var targetIndex: Int
+    var hasMoved: Bool
+  }
+
+  private struct ActiveTableCellSelectionDrag {
+    let tableStartParagraph: Int
+    let anchorRow: Int
+    let anchorColumn: Int
+    var isCrossCell: Bool
+  }
+
   private static let minAttachmentResizeWidth: CGFloat = 48
-  private static let markdownPasteboardType = NSPasteboard.PasteboardType(
+  static let markdownPasteboardType = NSPasteboard.PasteboardType(
     "jp.labee.NotulaKit.markdown")
-  private static let fragmentPasteboardType = NSPasteboard.PasteboardType(
+  static let fragmentPasteboardType = NSPasteboard.PasteboardType(
     "jp.labee.NotulaKit.fragment")
-  private static let legacyMarkdownPasteboardType = NSPasteboard.PasteboardType(
+  static let legacyMarkdownPasteboardType = NSPasteboard.PasteboardType(
     "net.daringfireball.markdown")
 
   package private(set) var model: EditorModel
   package let layout: NoteLayout
   package private(set) var headingOutline: EditorHeadingOutline
   package private(set) var attachmentResizer = EditorAttachmentResizer()
+  package private(set) var tableColumnResizer = EditorTableColumnResizer()
   package var attachmentAdapters: [any AttachmentSyntaxAdapterProtocol]
   package var attachmentRevision = 0 {
     didSet {
@@ -36,10 +66,27 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       updateCaret()
     }
   }
-  var isExportingImmediately = false
+  package var localization: EditorLocalization = .default
+  package var inputTraits: EditorInputTraits = .default {
+    didSet {
+      guard inputTraits != oldValue else { return }
+      applyInputTraits(inputTraits)
+    }
+  }
+  package var exportStrategy: EditorExportStrategy = .debounced(
+    EditorExportStrategy.defaultDebounce
+  )
+  {
+    didSet {
+      if isExportingImmediately, pendingExport != nil {
+        flushExport()
+      }
+    }
+  }
   var editorAccessibilityLabel: String?
   package var onChange: ((String) -> Void)?
   package var onMetrics: ((EditMetrics) -> Void)?
+  package var onBridgeMetrics: ((EditMetrics) -> Void)?
   package var onSelectionChange: (() -> Void)?
   package var onAttachmentActivate: ((AttachmentReference) -> Void)?
   package var onLinkActivate: ((LinkActivation) -> Bool)?
@@ -51,7 +98,10 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     didSet {
       guard isReadOnly != oldValue else { return }
       if isReadOnly {
+        dropIndicatorPosition = nil
         cancelAllAttachmentPreviews()
+        cancelAllTableColumnPreviews()
+        activeTableReorderDrag = nil
         if model.marked != nil {
           model.cancelComposition()
           inputContext?.discardMarkedText()
@@ -68,6 +118,14 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
   package var onBridgeStateChange: (() -> Void)?
   package var onBeforePaste: ((String?, TextPosition) -> Bool)?
+  package var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)?
+  package var onDropItems: (([EditorDropItem], TextPosition) -> Bool)?
+  package var dropIndicatorPosition: TextPosition? {
+    didSet {
+      guard dropIndicatorPosition != oldValue else { return }
+      updateDropIndicatorLayer()
+    }
+  }
   package var onInterceptKey: ((EditorInterceptedKey) -> Bool)?
   package var searchHighlightMatches: [FindMatch] = [] {
     didSet {
@@ -87,6 +145,15 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       needsDisplay = true
     }
   }
+  package var tableCellSelection: EditorTableCellSelection? {
+    didSet {
+      guard tableCellSelection != oldValue else { return }
+      updateCaret()
+      needsDisplay = true
+      window?.invalidateCursorRects(for: self)
+      onBridgeStateChange?()
+    }
+  }
   package var customTheme: NoteTheme? {
     didSet {
       if applyTheme() {
@@ -97,14 +164,21 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   package private(set) var lastExported: String
   private(set) var metrics = EditMetrics()
   private let caretLayer = CALayer()
+  private let dropIndicatorLayer = CALayer()
   private let contentLayer = CALayer()
   private var goalX: CGFloat?
   package var isUpstream = false
   private var isDragging = false
   private var dragAnchor: TextPosition?
   private var activeResizeDrag: ActiveResizeDrag?
+  private var activeTableColumnResizeDrag: ActiveTableColumnResizeDrag?
+  private var activeTableReorderDrag: ActiveTableReorderDrag?
+  private var isCommittingTableColumnResize = false
+  private var headingHoverTrackingArea: NSTrackingArea?
+  private var activeTableCellSelectionDrag: ActiveTableCellSelectionDrag?
   private var lastCollapsedParagraphIDs: Set<Int> = []
   private var pendingExport: Task<Void, Never>?
+  private let markdownExporter = IncrementalMarkdownExporter()
   lazy var textCheckingClient = TextCheckingClient(view: self)
   package lazy var textChecking = NSTextCheckingController(client: textCheckingClient)
   package var annotations = TextAnnotations()
@@ -113,9 +187,9 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   var accessibilityLineCache: (key: AccessibilityLineKey, starts: [Int])?
   var accessibilityParagraphLineCache = AccessibilityLineKey.ParagraphCache()
 
-  @objc var spellCheckingType: NSTextInputTraitType = .yes
-  @objc var grammarCheckingType: NSTextInputTraitType = .yes
-  @objc var autocorrectionType: NSTextInputTraitType = .no
+  @objc var spellCheckingType: NSTextInputTraitType = .default
+  @objc var grammarCheckingType: NSTextInputTraitType = .default
+  @objc var autocorrectionType: NSTextInputTraitType = .default
   @objc var smartQuotesType: NSTextInputTraitType = .no
   @objc var smartDashesType: NSTextInputTraitType = .no
   @objc var smartInsertDeleteType: NSTextInputTraitType = .no
@@ -125,8 +199,21 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   @objc var textCompletionType: NSTextInputTraitType = .no
   @objc var inlinePredictionType: NSTextInputTraitType = .no
   @objc var mathExpressionCompletionType: NSTextInputTraitType = .no
-  @objc var writingToolsBehavior: NSWritingToolsBehavior = .complete
-  @objc var allowedWritingToolsResultOptions: NSWritingToolsResultOptions = [.plainText]
+  @objc var writingToolsBehavior: NSWritingToolsBehavior = .complete {
+    didSet {
+      guard writingToolsBehavior != oldValue else { return }
+      writingToolsCoordinator?.preferredBehavior = writingToolsBehavior
+    }
+  }
+  @objc var allowedWritingToolsResultOptions: NSWritingToolsResultOptions = [
+    .plainText, .richText,
+  ]
+  {
+    didSet {
+      guard allowedWritingToolsResultOptions != oldValue else { return }
+      writingToolsCoordinator?.preferredResultOptions = allowedWritingToolsResultOptions
+    }
+  }
 
   package override var isFlipped: Bool { true }
   package override var acceptsFirstResponder: Bool { true }
@@ -134,15 +221,24 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   package var hasPendingExport: Bool { pendingExport != nil }
 
+  var isExportingImmediately: Bool {
+    get {
+      switch exportStrategy {
+      case .immediate: true
+      case .debounced(let duration): duration <= .zero
+      }
+    }
+    set {
+      exportStrategy = newValue ? .immediate : .debounced(EditorExportStrategy.defaultDebounce)
+    }
+  }
+
   var pasteboard: NSPasteboard = .general
 
   private var exportedRevision = 0
 
   private var isPreparing = false
   private var lastViewport: CGRect?
-  private var clipObserver: NSObjectProtocol?
-  private var clipFrameObserver: NSObjectProtocol?
-  private var windowObservers: [NSObjectProtocol] = []
 
   // MARK: Drawing
 
@@ -197,6 +293,38 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     }
   }
 
+  package var tableOverflowMode: TableOverflowMode {
+    get { layout.tableOverflowMode }
+    set {
+      guard layout.tableOverflowMode != newValue else { return }
+      layout.tableOverflowMode = newValue
+      relayout()
+    }
+  }
+
+  package var headingFoldControlVisibility: HeadingFoldControlVisibility {
+    get { layout.headingFoldControlVisibility }
+    set {
+      guard layout.headingFoldControlVisibility != newValue else { return }
+      layout.headingFoldControlVisibility = newValue
+      if newValue != .onHoverOrCollapsed {
+        layout.hoveredHeadingParagraphID = nil
+      }
+      updateTrackingAreas()
+      needsDisplay = true
+      window?.invalidateCursorRects(for: self)
+    }
+  }
+
+  package var codeFenceDisplayMode: CodeFenceDisplayMode {
+    get { layout.codeFenceDisplayMode }
+    set {
+      guard layout.codeFenceDisplayMode != newValue else { return }
+      layout.codeFenceDisplayMode = newValue
+      relayout()
+    }
+  }
+
   package init(
     markdown: String,
     attachmentAdapters: [any AttachmentSyntaxAdapterProtocol] = []
@@ -211,17 +339,22 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     wantsLayer = true
     caretLayer.isHidden = true
     caretLayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull()]
+    dropIndicatorLayer.isHidden = true
+    dropIndicatorLayer.cornerRadius = 1
+    dropIndicatorLayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull()]
     contentLayer.actions = [
       "position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "frame": NSNull(),
     ]
     layer?.addSublayer(contentLayer)
     layer?.addSublayer(caretLayer)
+    layer?.addSublayer(dropIndicatorLayer)
+    registerForDraggedTypes(Self.supportedDraggedTypes)
     applyTheme()
     layout.update(model)
     if NSWritingToolsCoordinator.isWritingToolsAvailable {
       let coordinator = NSWritingToolsCoordinator(delegate: self)
-      coordinator.preferredBehavior = .complete
-      coordinator.preferredResultOptions = [.plainText]
+      coordinator.preferredBehavior = writingToolsBehavior
+      coordinator.preferredResultOptions = allowedWritingToolsResultOptions
       writingToolsCoordinator = coordinator
     }
   }
@@ -233,8 +366,11 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   package func load(markdown: String) {
     pendingExport?.cancel()
     pendingExport = nil
+    dropIndicatorPosition = nil
     activeResizeDrag = nil
     attachmentResizer = EditorAttachmentResizer()
+    cancelTableInteractions()
+    tableColumnResizer = EditorTableColumnResizer()
     if model.marked != nil {
       model.cancelComposition()
     }
@@ -244,6 +380,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     }
     writingContexts.removeAll()
     model = Self.makeModel(markdown: markdown, attachmentAdapters: attachmentAdapters)
+    markdownExporter.reset()
     headingOutline = EditorHeadingOutline(model: model, layout: layout)
     lastCollapsedParagraphIDs = []
     lastExported = markdown
@@ -264,10 +401,12 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 
   package func applyExternal(markdown: String) {
-    guard !markdown.utf8.elementsEqual(lastExported.utf8) else { return }
+    guard !Self.areUTF8BytesEqual(markdown, lastExported) else { return }
     pendingExport?.cancel()
     pendingExport = nil
+    dropIndicatorPosition = nil
     cancelAllAttachmentPreviews()
+    cancelTableInteractions()
     if model.marked != nil {
       model.cancelComposition()
       inputContext?.discardMarkedText()
@@ -279,6 +418,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     if model.applyExternal(
       source: markdown, codec: GFMMarkdownCodec(attachmentAdapters: attachmentAdapters))
     {
+      markdownExporter.reset()
       lastExported = markdown
       exportedRevision = model.revision
       if !headingOutline.collapsedHeadingIDs.isEmpty {
@@ -296,7 +436,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     guard pendingExport != nil else { return }
     pendingExport?.cancel()
     pendingExport = nil
-    exportNow()
+    _ = exportNow(shouldNotifyMetrics: true)
   }
 
   // MARK: Layout
@@ -349,29 +489,19 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   package override func viewDidMoveToSuperview() {
     super.viewDidMoveToSuperview()
-    if let clipObserver { NotificationCenter.default.removeObserver(clipObserver) }
-    clipObserver = nil
-    if let clipFrameObserver { NotificationCenter.default.removeObserver(clipFrameObserver) }
-    clipFrameObserver = nil
+    NotificationCenter.default.removeObserver(
+      self, name: NSView.boundsDidChangeNotification, object: nil)
+    NotificationCenter.default.removeObserver(
+      self, name: NSView.frameDidChangeNotification, object: nil)
     guard let clip = enclosingScrollView?.contentView else { return }
     clip.postsBoundsChangedNotifications = true
     clip.postsFrameChangedNotifications = true
-    clipObserver = NotificationCenter.default.addObserver(
-      forName: NSView.boundsDidChangeNotification, object: clip, queue: .main
-    ) { [weak self] _ in
-      MainActor.assumeIsolated {
-        self?.prepareVisible()
-        self?.considerVisibleTextChecking()
-        self?.onBridgeStateChange?()
-      }
-    }
-    clipFrameObserver = NotificationCenter.default.addObserver(
-      forName: NSView.frameDidChangeNotification, object: clip, queue: .main
-    ) { [weak self] _ in
-      MainActor.assumeIsolated {
-        self?.onBridgeStateChange?()
-      }
-    }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(clipViewBoundsDidChange(_:)),
+      name: NSView.boundsDidChangeNotification, object: clip)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(clipViewFrameDidChange(_:)),
+      name: NSView.frameDidChangeNotification, object: clip)
   }
 
   package override func updateLayer() {
@@ -414,6 +544,17 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   package func edit(_ action: () -> Void) {
     let clock = ContinuousClock()
     let start = clock.now
+    if tableCellSelection != nil {
+      tableCellSelection = nil
+    }
+    if activeTableColumnResizeDrag != nil {
+      activeTableColumnResizeDrag = nil
+    }
+    if !isCommittingTableColumnResize {
+      tableColumnResizer.cancelAllPreviews(layout: layout)
+    }
+    activeTableReorderDrag = nil
+    activeTableCellSelectionDrag = nil
     if !isApplyingWritingTools, let coordinator = writingToolsCoordinator,
       coordinator.state != .inactive
     {
@@ -432,15 +573,33 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     inputContext?.invalidateCharacterCoordinates()
     window?.invalidateCursorRects(for: self)
     NSAccessibility.post(element: self, notification: .valueChanged)
-    metrics = EditMetrics(
-      modelMilliseconds: (afterModel - start).milliseconds,
-      layoutMilliseconds: (afterLayout - afterModel).milliseconds,
-      exportMilliseconds: metrics.exportMilliseconds,
-      rebuiltParagraphs: layout.lastRebuilt, reusedParagraphs: layout.lastReused)
-    onMetrics?(metrics)
-    onSelectionChange?()
-    onBridgeStateChange?()
-    scheduleExport()
+    let modelMilliseconds = (afterModel - start).milliseconds
+    let layoutMilliseconds = (afterLayout - afterModel).milliseconds
+    let rebuiltParagraphs = layout.lastRebuilt
+    let reusedParagraphs = layout.lastReused
+    if isExportingImmediately, model.marked == nil {
+      let exportMilliseconds = scheduleExport(shouldNotifyMetrics: false)
+      metrics = EditMetrics(
+        modelMilliseconds: modelMilliseconds,
+        layoutMilliseconds: layoutMilliseconds,
+        exportMilliseconds: exportMilliseconds,
+        rebuiltParagraphs: rebuiltParagraphs,
+        reusedParagraphs: reusedParagraphs)
+      notifyMetrics()
+      onSelectionChange?()
+      onBridgeStateChange?()
+    } else {
+      metrics = EditMetrics(
+        modelMilliseconds: modelMilliseconds,
+        layoutMilliseconds: layoutMilliseconds,
+        exportMilliseconds: 0,
+        rebuiltParagraphs: rebuiltParagraphs,
+        reusedParagraphs: reusedParagraphs)
+      notifyMetrics()
+      onSelectionChange?()
+      onBridgeStateChange?()
+      _ = scheduleExport(shouldNotifyMetrics: true)
+    }
     textDidChangeForChecking()
   }
 
@@ -451,11 +610,21 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       layout.update(model)
       prepareVisible()
       scheduleExport()
-    } else if layout.collapsedParagraphIDs != lastCollapsedParagraphIDs {
-      lastCollapsedParagraphIDs = layout.collapsedParagraphIDs
-      accessibilityLineCache = nil
-      prepareVisible()
-      window?.invalidateCursorRects(for: self)
+    } else {
+      var didLayoutChange = false
+      if layout.collapsedParagraphIDs != lastCollapsedParagraphIDs {
+        lastCollapsedParagraphIDs = layout.collapsedParagraphIDs
+        didLayoutChange = true
+      }
+      if layout.syncInteractiveDisplay(for: model) {
+        didLayoutChange = true
+      }
+      if didLayoutChange {
+        accessibilityLineCache = nil
+        prepareVisible()
+        resizeToFit()
+        window?.invalidateCursorRects(for: self)
+      }
     }
     needsDisplay = true
     updateCaret()
@@ -481,6 +650,13 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     if activeResizeDrag != nil {
       cancelAttachmentResizeDrag()
     }
+    if activeTableColumnResizeDrag != nil {
+      cancelTableColumnResizeDrag()
+    }
+    if activeTableReorderDrag != nil {
+      cancelTableReorderDrag()
+    }
+    activeTableCellSelectionDrag = nil
     if model.marked != nil {
       inputContext?.discardMarkedText()
       if isReadOnly {
@@ -497,16 +673,17 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   package override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
-    windowObservers = []
+    NotificationCenter.default.removeObserver(
+      self, name: NSWindow.didBecomeKeyNotification, object: nil)
+    NotificationCenter.default.removeObserver(
+      self, name: NSWindow.didResignKeyNotification, object: nil)
     guard let window else { return }
-    windowObservers = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification].map {
-      name in
-      NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) {
-        [weak self] _ in
-        MainActor.assumeIsolated { self?.windowKeyChanged() }
-      }
-    }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(windowKeyStatusDidChange(_:)),
+      name: NSWindow.didBecomeKeyNotification, object: window)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(windowKeyStatusDidChange(_:)),
+      name: NSWindow.didResignKeyNotification, object: window)
     Task { @MainActor [weak self] in
       guard let self, let window = self.window else { return }
       if window.firstResponder === window || window.firstResponder == nil {
@@ -521,6 +698,9 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       if let foldRect = layout.headingFoldRect(forParagraph: position) {
         addCursorRect(foldRect, cursor: .pointingHand)
       }
+      if let indicatorRect = layout.headingCollapsedIndicatorRect(forParagraph: position) {
+        addCursorRect(indicatorRect, cursor: .pointingHand)
+      }
     }
     if !isReadOnly {
       for rect in layout.checkboxRects(in: visibleRect) {
@@ -533,7 +713,46 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
         else { continue }
         addCursorRect(handleRect.insetBy(dx: -4, dy: -4), cursor: .resizeLeftRight)
       }
+      addTableControlCursorRects()
     }
+  }
+
+  package override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let existing = headingHoverTrackingArea {
+      removeTrackingArea(existing)
+      headingHoverTrackingArea = nil
+    }
+    guard headingFoldControlVisibility == .onHoverOrCollapsed else { return }
+    let area = NSTrackingArea(
+      rect: .zero,
+      options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      owner: self,
+      userInfo: nil)
+    addTrackingArea(area)
+    headingHoverTrackingArea = area
+  }
+
+  package override func mouseMoved(with event: NSEvent) {
+    guard headingFoldControlVisibility == .onHoverOrCollapsed else {
+      super.mouseMoved(with: event)
+      return
+    }
+    let point = convert(event.locationInWindow, from: nil)
+    let nextHoveredID = layout.foldableHeadingParagraphID(at: point)
+    guard layout.hoveredHeadingParagraphID != nextHoveredID else { return }
+    layout.hoveredHeadingParagraphID = nextHoveredID
+    needsDisplay = true
+    window?.invalidateCursorRects(for: self)
+  }
+
+  package override func mouseExited(with event: NSEvent) {
+    if layout.hoveredHeadingParagraphID != nil {
+      layout.hoveredHeadingParagraphID = nil
+      needsDisplay = true
+      window?.invalidateCursorRects(for: self)
+    }
+    super.mouseExited(with: event)
   }
 
   // MARK: Mouse
@@ -545,6 +764,13 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     if activeResizeDrag != nil {
       cancelAttachmentResizeDrag()
     }
+    if activeTableColumnResizeDrag != nil {
+      cancelTableColumnResizeDrag()
+    }
+    if activeTableReorderDrag != nil {
+      cancelTableReorderDrag()
+    }
+    activeTableCellSelectionDrag = nil
     let hadMarkedText = hasMarkedText() || model.marked != nil
     if model.marked != nil {
       inputContext?.discardMarkedText()
@@ -557,6 +783,11 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     let point = convert(event.locationInWindow, from: nil)
     if !hadMarkedText, !isReadOnly, model.marked == nil, event.clickCount == 1,
       beginAttachmentResizeDrag(at: point)
+    {
+      return
+    }
+    if !hadMarkedText, !isReadOnly, model.marked == nil, event.clickCount == 1,
+      didClickTableControl(at: point)
     {
       return
     }
@@ -582,20 +813,39 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     var isUpstream = false
     switch event.clickCount {
     case 2:
+      tableCellSelection = nil
       let word = model.wordRange(at: position)
       model.select(
         anchor: TextPosition(paragraph: position.paragraph, offset: word.lowerBound),
         head: TextPosition(paragraph: position.paragraph, offset: word.upperBound))
     case 3...:
-      model.select(
-        anchor: TextPosition(paragraph: position.paragraph, offset: 0),
-        head: TextPosition(
-          paragraph: position.paragraph,
-          offset: model.document.paragraphs[position.paragraph].length))
+      tableCellSelection = nil
+      if let cellRange = EditorTableOperations.cellTextRange(in: model, at: position) {
+        model.select(
+          anchor: TextPosition(paragraph: position.paragraph, offset: cellRange.lowerBound),
+          head: TextPosition(paragraph: position.paragraph, offset: cellRange.upperBound))
+      } else {
+        model.select(
+          anchor: TextPosition(paragraph: position.paragraph, offset: 0),
+          head: TextPosition(
+            paragraph: position.paragraph,
+            offset: model.document.paragraphs[position.paragraph].length))
+      }
     default:
-      let extending = event.modifierFlags.contains(.shift)
-      model.setCaret(position, extending: extending)
-      isUpstream = !extending && hit.upstream
+      let isExtending = event.modifierFlags.contains(.shift)
+      if isExtending, didShiftClickTableCellSelection(at: point, position: position) {
+        return
+      }
+      tableCellSelection = nil
+      model.setCaret(position, extending: isExtending)
+      isUpstream = !isExtending && hit.upstream
+      if !isExtending, let cellCoord = layout.tableCellCoordinate(at: point) {
+        activeTableCellSelectionDrag = ActiveTableCellSelectionDrag(
+          tableStartParagraph: cellCoord.tableStartParagraph,
+          anchorRow: cellCoord.rowIndex,
+          anchorColumn: cellCoord.columnIndex,
+          isCrossCell: false)
+      }
     }
     dragAnchor = model.anchor ?? model.caret
     isDragging = true
@@ -613,6 +863,23 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       updateAttachmentResizeDrag(to: point)
       return
     }
+    if activeTableColumnResizeDrag != nil {
+      let point = convert(event.locationInWindow, from: nil)
+      updateTableColumnResizeDrag(to: point)
+      return
+    }
+    if activeTableReorderDrag != nil {
+      let point = convert(event.locationInWindow, from: nil)
+      updateTableReorderDrag(to: point)
+      return
+    }
+    if activeTableCellSelectionDrag != nil {
+      autoscroll(with: event)
+      let point = convert(event.locationInWindow, from: nil)
+      if updateTableCellSelectionDrag(to: point) {
+        return
+      }
+    }
     guard isDragging, let anchor = dragAnchor else { return }
     autoscroll(with: event)
     let point = convert(event.locationInWindow, from: nil)
@@ -625,7 +892,33 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       endAttachmentResizeDrag()
       return
     }
+    if activeTableColumnResizeDrag != nil {
+      endTableColumnResizeDrag()
+      return
+    }
+    if activeTableReorderDrag != nil {
+      endTableReorderDrag()
+      return
+    }
+    activeTableCellSelectionDrag = nil
     isDragging = false
+  }
+
+  package override func scrollWheel(with event: NSEvent) {
+    guard tableOverflowMode == .scroll,
+      abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+    else {
+      super.scrollWheel(with: event)
+      return
+    }
+    let point = convert(event.locationInWindow, from: nil)
+    let deltaX =
+      event.hasPreciseScrollingDeltas
+      ? event.scrollingDeltaX
+      : event.scrollingDeltaX * 10
+    if !scrollTableHorizontally(by: deltaX, at: point) {
+      super.scrollWheel(with: event)
+    }
   }
 
   @discardableResult
@@ -671,6 +964,22 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     return onMathActivate(target)
   }
 
+  package func shouldDisplayCaret(isFocused: Bool) -> Bool {
+    guard !isReadOnly && isFocused && model.selection == nil && tableCellSelection == nil else {
+      return false
+    }
+    if tableOverflowMode == .scroll, model.isInTable,
+      let geometry = layout.tableControlGeometry(forTableAt: model.caret.paragraph),
+      geometry.maxHorizontalScrollOffset > 0
+    {
+      let frame = caretRect
+      if frame.maxX < geometry.tableFrame.minX || frame.minX > geometry.tableFrame.maxX {
+        return false
+      }
+    }
+    return true
+  }
+
   @discardableResult
   package func toggleHeadingFold(at paragraphIndex: Int) -> Bool {
     guard paragraphIndex >= 0, paragraphIndex < model.document.count else { return false }
@@ -682,6 +991,10 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     _ = headingOutline.toggleCollapsed(
       atParagraphIndex: paragraphIndex, visibleRect: viewportVisibleRect)
     guard layout.collapsedParagraphIDs != before else { return false }
+    if tableCellSelection != nil {
+      tableCellSelection = nil
+    }
+    _ = layout.syncInteractiveDisplay(for: model)
     lastCollapsedParagraphIDs = layout.collapsedParagraphIDs
     accessibilityLineCache = nil
     prepareVisible()
@@ -720,7 +1033,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   package override func menu(for event: NSEvent) -> NSMenu? {
     let point = convert(event.locationInWindow, from: nil)
-    if model.selection == nil {
+    if model.selection == nil, tableCellSelection == nil {
       finishMarkedText()
       model.setCaret(layout.position(at: point))
       selectionChanged()
@@ -740,29 +1053,53 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     }
     if isReadOnly {
       item(
-        String(localized: "editor.menu.copy", defaultValue: "Copy", bundle: .module),
+        localization.resolve(
+          key: "editor.menu.copy",
+          defaultValue: "Copy",
+          fallback: String(localized: "editor.menu.copy", defaultValue: "Copy", bundle: .module)
+        ),
         #selector(copy(_:)), "c")
       if model.marked == nil, let activation = model.linkActivation(at: model.caret) {
         menu.addItem(.separator())
-        let format = String(
-          localized: "editor.menu.openLink", defaultValue: "Open Link: %@", bundle: .module)
+        let format = localization.resolve(
+          key: "editor.menu.openLink",
+          defaultValue: "Open Link: %@",
+          fallback: String(
+            localized: "editor.menu.openLink", defaultValue: "Open Link: %@", bundle: .module)
+        )
         item(String(format: format, activation.rawURL), #selector(openLinkAction(_:)))
       }
       return menu
     }
     item(
-      String(localized: "editor.menu.cut", defaultValue: "Cut", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.cut",
+        defaultValue: "Cut",
+        fallback: String(localized: "editor.menu.cut", defaultValue: "Cut", bundle: .module)
+      ),
       #selector(cut(_:)), "x")
     item(
-      String(localized: "editor.menu.copy", defaultValue: "Copy", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.copy",
+        defaultValue: "Copy",
+        fallback: String(localized: "editor.menu.copy", defaultValue: "Copy", bundle: .module)
+      ),
       #selector(copy(_:)), "c")
     item(
-      String(localized: "editor.menu.paste", defaultValue: "Paste", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.paste",
+        defaultValue: "Paste",
+        fallback: String(localized: "editor.menu.paste", defaultValue: "Paste", bundle: .module)
+      ),
       #selector(paste(_:)), "v")
     item(
-      String(
-        localized: "editor.menu.pasteAsPlainText", defaultValue: "Paste as Plain Text",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.pasteAsPlainText",
+        defaultValue: "Paste as Plain Text",
+        fallback: String(
+          localized: "editor.menu.pasteAsPlainText", defaultValue: "Paste as Plain Text",
+          bundle: .module)
+      ),
       #selector(pasteAsPlainText(_:)), "v", [.command, .option, .shift])
     menu.addItem(.separator())
     func styleItem(
@@ -776,32 +1113,61 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       menu.addItem(entry)
     }
     styleItem(
-      String(localized: "editor.menu.bold", defaultValue: "Bold", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.bold",
+        defaultValue: "Bold",
+        fallback: String(localized: "editor.menu.bold", defaultValue: "Bold", bundle: .module)
+      ),
       #selector(toggleBoldAction(_:)), .bold, "b")
     styleItem(
-      String(localized: "editor.menu.italic", defaultValue: "Italic", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.italic",
+        defaultValue: "Italic",
+        fallback: String(localized: "editor.menu.italic", defaultValue: "Italic", bundle: .module)
+      ),
       #selector(toggleItalicAction(_:)), .italic, "i")
     styleItem(
-      String(
-        localized: "editor.menu.strikethrough", defaultValue: "Strikethrough", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.strikethrough",
+        defaultValue: "Strikethrough",
+        fallback: String(
+          localized: "editor.menu.strikethrough", defaultValue: "Strikethrough", bundle: .module)
+      ),
       #selector(toggleStrikeAction(_:)), .strike, "x", [.command, .shift])
     styleItem(
-      String(localized: "editor.menu.highlight", defaultValue: "Highlight", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.highlight",
+        defaultValue: "Highlight",
+        fallback: String(
+          localized: "editor.menu.highlight", defaultValue: "Highlight", bundle: .module)
+      ),
       #selector(toggleHighlightAction(_:)), .highlight, "h", [.command, .shift])
     styleItem(
-      String(localized: "editor.menu.code", defaultValue: "Code", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.code",
+        defaultValue: "Code",
+        fallback: String(localized: "editor.menu.code", defaultValue: "Code", bundle: .module)
+      ),
       #selector(toggleCodeAction(_:)), .code, "e")
     if onRequestLink != nil {
       item(
-        String(localized: "editor.menu.link", defaultValue: "Link…", bundle: .module),
+        localization.resolve(
+          key: "editor.menu.link",
+          defaultValue: "Link…",
+          fallback: String(localized: "editor.menu.link", defaultValue: "Link…", bundle: .module)
+        ),
         #selector(editLinkAction(_:)), "k")
     }
     if model.marked == nil, model.selection == nil,
       let activation = model.linkActivation(at: model.caret)
     {
       menu.addItem(.separator())
-      let format = String(
-        localized: "editor.menu.openLink", defaultValue: "Open Link: %@", bundle: .module)
+      let format = localization.resolve(
+        key: "editor.menu.openLink",
+        defaultValue: "Open Link: %@",
+        fallback: String(
+          localized: "editor.menu.openLink", defaultValue: "Open Link: %@", bundle: .module)
+      )
       item(String(format: format, activation.rawURL), #selector(openLinkAction(_:)))
     }
     menu.addItem(.separator())
@@ -809,7 +1175,12 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       menu.addItem(makeTableMenuItem())
     } else {
       item(
-        String(localized: "editor.menu.insertTable", defaultValue: "Insert Table", bundle: .module),
+        localization.resolve(
+          key: "editor.menu.insertTable",
+          defaultValue: "Insert Table",
+          fallback: String(
+            localized: "editor.menu.insertTable", defaultValue: "Insert Table", bundle: .module)
+        ),
         #selector(insertTableAction(_:)))
     }
     return menu
@@ -887,7 +1258,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   // MARK: Commands
 
   package func toggle(_ style: InlineStyle) {
-    guard !isReadOnly else { return }
+    guard !isReadOnly, model.marked == nil else { return }
     edit { model.toggle(style) }
   }
 
@@ -921,11 +1292,23 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   // MARK: Keyboard
 
   package override func keyDown(with event: NSEvent) {
-    if activeResizeDrag != nil,
-      event.keyCode == 53 || event.charactersIgnoringModifiers == "\u{1B}"
-    {
-      cancelAttachmentResizeDrag()
-      return
+    if event.keyCode == 53 || event.charactersIgnoringModifiers == "\u{1B}" {
+      if activeResizeDrag != nil {
+        cancelAttachmentResizeDrag()
+        return
+      }
+      if activeTableColumnResizeDrag != nil {
+        cancelTableColumnResizeDrag()
+        return
+      }
+      if activeTableReorderDrag != nil {
+        cancelTableReorderDrag()
+        return
+      }
+      if tableCellSelection != nil {
+        tableCellSelection = nil
+        return
+      }
     }
     if event.modifierFlags.contains(.command),
       event.keyCode == 36 || event.charactersIgnoringModifiers == "\r",
@@ -1043,9 +1426,31 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       scrollToVisible(caretRect.insetBy(dx: 0, dy: -visible.height / 2))
     case #selector(deleteBackward(_:)), #selector(deleteBackwardByDecomposingPreviousCharacter(_:)):
       guard !isReadOnly else { return }
+      if let cellSelection = tableCellSelection {
+        edit {
+          _ = EditorTableOperations.clearCellRect(
+            in: model,
+            tableStartParagraph: cellSelection.tableStartParagraph,
+            rowRange: cellSelection.rowRange,
+            columnRange: cellSelection.columnRange,
+            isReadOnly: isReadOnly)
+        }
+        return
+      }
       edit { model.deleteBackward() }
     case #selector(deleteForward(_:)):
       guard !isReadOnly else { return }
+      if let cellSelection = tableCellSelection {
+        edit {
+          _ = EditorTableOperations.clearCellRect(
+            in: model,
+            tableStartParagraph: cellSelection.tableStartParagraph,
+            rowRange: cellSelection.rowRange,
+            columnRange: cellSelection.columnRange,
+            isReadOnly: isReadOnly)
+        }
+        return
+      }
       edit { model.deleteForward() }
     case #selector(deleteWordBackward(_:)):
       guard !isReadOnly else { return }
@@ -1088,9 +1493,22 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
         cancelAttachmentResizeDrag()
         return
       }
+      if activeTableColumnResizeDrag != nil {
+        cancelTableColumnResizeDrag()
+        return
+      }
+      if activeTableReorderDrag != nil {
+        cancelTableReorderDrag()
+        return
+      }
+      if tableCellSelection != nil {
+        tableCellSelection = nil
+        return
+      }
       finishMarkedText(canceling: true)
       selectionChanged()
     case #selector(selectAll(_:)):
+      tableCellSelection = nil
       finishMarkedText()
       model.selectAll()
       selectionChanged()
@@ -1108,13 +1526,39 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 
   @objc func cut(_ sender: Any?) {
-    guard !isReadOnly, model.selection != nil else { return }
+    guard !isReadOnly else { return }
+    if let cellSelection = tableCellSelection {
+      guard copySelectionToPasteboard() else { return }
+      edit {
+        _ = EditorTableOperations.clearCellRect(
+          in: model,
+          tableStartParagraph: cellSelection.tableStartParagraph,
+          rowRange: cellSelection.rowRange,
+          columnRange: cellSelection.columnRange,
+          isReadOnly: isReadOnly)
+      }
+      return
+    }
+    guard model.selection != nil else { return }
     guard copySelectionToPasteboard() else { return }
     edit { _ = model.cut() }
   }
 
   @objc func paste(_ sender: Any?) {
-    guard !isReadOnly else { return }
+    guard !isReadOnly, model.marked == nil else { return }
+    let cellSelectionBeforePaste = tableCellSelection
+    let pastePosition = cellSelectionBeforePaste.flatMap {
+      tableCellStartPosition(
+        tableStartParagraph: $0.tableStartParagraph,
+        row: $0.rowRange.lowerBound,
+        column: $0.columnRange.lowerBound)
+    }
+    let effectivePastePosition = pastePosition ?? model.caret
+    if let onBeforeRichPaste,
+      onBeforeRichPaste(extractRawPasteContent(from: pasteboard), effectivePastePosition)
+    {
+      return
+    }
     let fragmentData = pasteboard.data(forType: Self.fragmentPasteboardType)
     let hasValidFragment = fragmentData.flatMap(RichTextFragment.init(data:)) != nil
     let explicitMarkdown =
@@ -1122,65 +1566,94 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       ?? pasteboard.string(forType: Self.legacyMarkdownPasteboardType)
     let plainText = pasteboard.string(forType: .string)
     let text = explicitMarkdown ?? plainText
-    if let onBeforePaste, onBeforePaste(text, model.caret) {
+    if let onBeforePaste, onBeforePaste(text, effectivePastePosition) {
       return
     }
     let htmlLines = pasteboardHTML().map { HTMLDecoder().decode($0) } ?? []
-    let shouldPasteHTML =
-      explicitMarkdown == nil
-      && !htmlLines.isEmpty
-      && (plainText == nil || HTMLDecoder.hasRichFormatting(htmlLines))
-    guard hasValidFragment || shouldPasteHTML || text != nil else { return }
+    let isInsideTable = pastePosition != nil || model.isInTable
+    let resolution = EditorTablePasteResolver.resolve(
+      fragmentData: fragmentData,
+      hasValidFragment: hasValidFragment,
+      explicitMarkdown: explicitMarkdown,
+      plainText: plainText,
+      htmlLines: htmlLines,
+      isInsideTable: isInsideTable,
+      pastePosition: pastePosition)
+    guard resolution != .none else { return }
     edit {
-      if let fragmentData, model.insertFragmentData(fragmentData) {
-        return
-      }
-      if shouldPasteHTML, model.insertDecodedLines(htmlLines) {
-        return
-      }
-      if let text, !model.insertAttachment(text, adapters: attachmentAdapters) {
-        model.insertMarkdown(text)
+      switch resolution {
+      case .insertFragment(let data):
+        _ = model.insertFragmentData(data)
+      case .pasteTableRows(let rows, let targetPosition, let hasHeaderRow):
+        let outcome = EditorTableOperations.paste(
+          rows,
+          at: targetPosition,
+          hasHeaderRow: hasHeaderRow,
+          newlineMode: .htmlBreak,
+          in: model,
+          isReadOnly: isReadOnly)
+        if case .rejected(.unsupportedContext) = outcome,
+          let fallbackText = plainText ?? text, !fallbackText.isEmpty,
+          !model.insertAttachment(fallbackText, adapters: attachmentAdapters)
+        {
+          model.insertMarkdown(fallbackText)
+        }
+      case .insertDecodedLines(let lines):
+        _ = model.insertDecodedLines(lines)
+      case .insertText(let insertText):
+        if !model.insertAttachment(insertText, adapters: attachmentAdapters) {
+          model.insertMarkdown(insertText)
+        }
+      case .none:
+        break
       }
     }
   }
 
   @objc func pasteAsPlainText(_ sender: Any?) {
-    guard !isReadOnly else { return }
-    guard let text = pasteboard.string(forType: .string) else { return }
+    guard !isReadOnly, model.marked == nil else { return }
+    guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return }
     edit { model.insertPlainText(text) }
   }
 
   @objc package func undo(_ sender: Any?) {
-    guard !isReadOnly else { return }
+    guard !isReadOnly, model.marked == nil else { return }
     edit { model.undo() }
   }
 
   @objc package func redo(_ sender: Any?) {
-    guard !isReadOnly else { return }
+    guard !isReadOnly, model.marked == nil else { return }
     edit { model.redo() }
   }
 
   package override func selectAll(_ sender: Any?) {
+    tableCellSelection = nil
+    finishMarkedText()
     model.selectAll()
     selectionChanged()
   }
 
   package func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
     switch item.action {
-    case #selector(undo(_:)): return !isReadOnly && model.history.canUndo
-    case #selector(redo(_:)): return !isReadOnly && model.history.canRedo
-    case #selector(copy(_:)): return model.selection != nil
-    case #selector(cut(_:)): return !isReadOnly && model.selection != nil
+    case #selector(undo(_:)):
+      return !isReadOnly && model.marked == nil && model.history.canUndo
+    case #selector(redo(_:)):
+      return !isReadOnly && model.marked == nil && model.history.canRedo
+    case #selector(copy(_:)): return model.selection != nil || tableCellSelection != nil
+    case #selector(cut(_:)):
+      return !isReadOnly && (model.selection != nil || tableCellSelection != nil)
     case #selector(paste(_:)):
       return !isReadOnly
+        && model.marked == nil
         && (pasteboard.data(forType: Self.fragmentPasteboardType) != nil
           || pasteboard.string(forType: Self.markdownPasteboardType) != nil
           || pasteboard.string(forType: Self.legacyMarkdownPasteboardType) != nil
           || pasteboardHTML() != nil
           || pasteboard.string(forType: .string) != nil
+          || (onBeforeRichPaste != nil && hasInterceptablePasteContent(in: pasteboard))
           || (onBeforePaste != nil && !(pasteboard.types?.isEmpty ?? true)))
     case #selector(pasteAsPlainText(_:)):
-      return !isReadOnly && pasteboard.string(forType: .string) != nil
+      return !isReadOnly && model.marked == nil && pasteboard.string(forType: .string) != nil
     case #selector(toggleBoldAction(_:)):
       return validateStyleAction(.bold, menuItem: item as? NSMenuItem)
     case #selector(toggleItalicAction(_:)):
@@ -1361,6 +1834,20 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   private static func makeDocumentID() -> UUID { Live.makeDocumentID() }
 
+  @objc private func clipViewBoundsDidChange(_ notification: Notification) {
+    prepareVisible()
+    considerVisibleTextChecking()
+    onBridgeStateChange?()
+  }
+
+  @objc private func clipViewFrameDidChange(_ notification: Notification) {
+    onBridgeStateChange?()
+  }
+
+  @objc private func windowKeyStatusDidChange(_ notification: Notification) {
+    windowKeyChanged()
+  }
+
   private static func makeModel(
     markdown: String, attachmentAdapters: [any AttachmentSyntaxAdapterProtocol]
   ) -> EditorModel {
@@ -1369,46 +1856,86 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     return EditorModel(document: document, history: Live.makeHistory())
   }
 
-  private func scheduleExport() {
+  private static func areUTF8BytesEqual(_ lhs: String, _ rhs: String) -> Bool {
+    let fastResult = lhs.utf8.withContiguousStorageIfAvailable { lhsBuffer in
+      rhs.utf8.withContiguousStorageIfAvailable { rhsBuffer -> Bool in
+        guard lhsBuffer.count == rhsBuffer.count else { return false }
+        if lhsBuffer.baseAddress == rhsBuffer.baseAddress {
+          return true
+        }
+        return lhsBuffer.elementsEqual(rhsBuffer)
+      }
+    }
+    if let resolved = fastResult.flatMap({ $0 }) {
+      return resolved
+    }
+    return lhs.utf8.elementsEqual(rhs.utf8)
+  }
+
+  private func notifyMetrics() {
+    onMetrics?(metrics)
+    onBridgeMetrics?(metrics)
+  }
+
+  @discardableResult
+  private func scheduleExport(shouldNotifyMetrics: Bool = true) -> Double {
     guard model.marked == nil else {
       pendingExport?.cancel()
       pendingExport = nil
-      return
+      return 0
     }
-    if isExportingImmediately {
-      guard exportedRevision != model.revision else { return }
+    switch exportStrategy {
+    case .immediate:
+      pendingExport?.cancel()
+      pendingExport = nil
+      guard exportedRevision != model.revision else { return 0 }
       exportedRevision = model.revision
-      exportNow()
-      return
-    }
-    exportedRevision = model.revision
-    pendingExport?.cancel()
-    pendingExport = Task { @MainActor [weak self] in
-      do {
-        try await Task.sleep(for: .seconds(Self.exportDelay))
-      } catch {
-        return
+      return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
+    case .debounced(let duration) where duration <= .zero:
+      pendingExport?.cancel()
+      pendingExport = nil
+      guard exportedRevision != model.revision else { return 0 }
+      exportedRevision = model.revision
+      return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
+    case .debounced(let duration):
+      exportedRevision = model.revision
+      pendingExport?.cancel()
+      pendingExport = Task { @MainActor [weak self] in
+        do {
+          try await Task.sleep(for: duration)
+        } catch {
+          return
+        }
+        guard !Task.isCancelled else { return }
+        self?.pendingExport = nil
+        _ = self?.exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
       }
-      guard !Task.isCancelled else { return }
-      self?.pendingExport = nil
-      self?.exportNow()
+      return 0
     }
   }
 
-  private func exportNow() {
-    guard model.marked == nil else { return }
+  @discardableResult
+  private func exportNow(shouldNotifyMetrics: Bool = true) -> Double {
+    guard model.marked == nil else { return 0 }
     let clock = ContinuousClock()
     let start = clock.now
-    let codec = GFMMarkdownCodec(attachmentAdapters: attachmentAdapters)
-    let markdown = codec.encode(
-      attachmentResizer.committedContents(in: model.document),
-      metadata: DefaultDocumentMetadata(lineEnding: model.document.lineEnding))
-    metrics.exportMilliseconds = (clock.now - start).milliseconds
-    onMetrics?(metrics)
-    if !markdown.utf8.elementsEqual(lastExported.utf8) {
+    let contentsOverride =
+      attachmentResizer.hasActivePreview
+      ? attachmentResizer.committedContents(in: model.document) : nil
+    let markdown = markdownExporter.export(
+      document: model.document,
+      contents: contentsOverride,
+      attachmentAdapters: attachmentAdapters)
+    let exportMilliseconds = (clock.now - start).milliseconds
+    if shouldNotifyMetrics {
+      metrics.exportMilliseconds = exportMilliseconds
+      notifyMetrics()
+    }
+    if !Self.areUTF8BytesEqual(markdown, lastExported) {
       lastExported = markdown
       onChange?(markdown)
     }
+    return exportMilliseconds
   }
 
   @discardableResult
@@ -1420,21 +1947,17 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
       target = .standard(dark: dark)
     }
-    let current = layout.theme
-    let didChange =
-      target.identifier != current.identifier || target.bodySize != current.bodySize
-      || target.isDark != current.isDark
-    if didChange {
-      layout.setTheme(target)
-    }
+    let didChange = layout.setTheme(target)
     effectiveAppearance.performAsCurrentDrawingAppearance {
       caretLayer.backgroundColor = NSColor.controlAccentColor.cgColor
+      dropIndicatorLayer.backgroundColor = NSColor.controlAccentColor.cgColor
     }
     return didChange
   }
 
   private func relayout() {
     layout.update(model)
+    accessibilityLineCache = nil
     prepareVisible()
     needsDisplay = true
     updateCaret()
@@ -1475,7 +1998,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   private func paint(in context: CGContext, rect: CGRect) {
     drawBlockHighlight(in: context, rect: rect)
     drawSearchHighlights(in: context, rect: rect)
-    if let range = model.selection {
+    if tableCellSelection == nil, let range = model.selection {
       context.setFillColor(layout.theme.selection)
       for selected in layout.selectionRects(
         from: range.start, to: range.end, model: model, in: rect)
@@ -1483,7 +2006,9 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
         context.fill(selected)
       }
     }
+    drawTableCellSelection(in: context, rect: rect)
     layout.draw(in: context, rect: rect)
+    drawTableControls(in: context, rect: rect)
     drawAttachmentResizeHandles(in: context, rect: rect)
     drawTextCheckingMarks(in: context, rect: rect)
   }
@@ -1628,6 +2153,665 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     }
   }
 
+  private func activeTableStartParagraph() -> Int? {
+    if let cellSelection = tableCellSelection {
+      return cellSelection.tableStartParagraph
+    }
+    if let drag = activeTableColumnResizeDrag {
+      return drag.tableStartParagraph
+    }
+    if let drag = activeTableReorderDrag {
+      return drag.tableStartParagraph
+    }
+    if model.isInTable {
+      return EditorTableOperations.cellCoordinate(in: model)?.tableStartParagraph
+    }
+    return nil
+  }
+
+  private func activeTableControlGeometry() -> EditorTableControlGeometry? {
+    guard let tableStart = activeTableStartParagraph() else { return nil }
+    return layout.tableControlGeometry(forTableAt: tableStart)
+  }
+
+  private func drawTableCellSelection(in context: CGContext, rect: CGRect) {
+    guard let selection = tableCellSelection,
+      let geometry = layout.tableControlGeometry(forTableAt: selection.tableStartParagraph)
+    else { return }
+    var unionRect = CGRect.null
+    context.saveGState()
+    context.setFillColor(layout.theme.selection)
+    for row in selection.rowRange where row < geometry.cellRects.count {
+      let rowCells = geometry.cellRects[row]
+      for col in selection.columnRange where col < rowCells.count {
+        let cellRect = rowCells[col]
+        guard cellRect.width > 0, cellRect.height > 0 else { continue }
+        if cellRect.intersects(rect) {
+          context.fill(cellRect)
+        }
+        unionRect = unionRect.isNull ? cellRect : unionRect.union(cellRect)
+      }
+    }
+    if !unionRect.isNull, unionRect.intersects(rect) {
+      context.setStrokeColor(layout.theme.accentColor)
+      context.setLineWidth(1.5)
+      context.stroke(unionRect.insetBy(dx: 0.75, dy: 0.75))
+    }
+    context.restoreGState()
+  }
+
+  private func drawTableControls(in context: CGContext, rect: CGRect) {
+    guard !isReadOnly, let geometry = activeTableControlGeometry() else { return }
+    let isDark = layout.theme.isDark
+    let defaultFill = CGColor(
+      srgbRed: isDark ? 0.20 : 0.94, green: isDark ? 0.21 : 0.95, blue: isDark ? 0.24 : 0.97,
+      alpha: isDark ? 0.85 : 0.90)
+    let activeFill =
+      layout.theme.accentColor.copy(alpha: 0.85)
+      ?? CGColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 0.85)
+    let borderColor = CGColor(
+      srgbRed: isDark ? 0.72 : 0.22, green: isDark ? 0.75 : 0.24, blue: isDark ? 0.80 : 0.28,
+      alpha: isDark ? 0.40 : 0.24)
+    let iconColor = CGColor(
+      srgbRed: isDark ? 0.86 : 0.28, green: isDark ? 0.88 : 0.30, blue: isDark ? 0.92 : 0.34,
+      alpha: 0.85)
+    let activeIconColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.95)
+
+    if geometry.addRowButtonRect.intersects(rect) {
+      drawTableAddButton(
+        in: context,
+        rect: geometry.addRowButtonRect,
+        fill: defaultFill,
+        border: borderColor,
+        stroke: iconColor)
+    }
+    if geometry.addColumnButtonRect.intersects(rect) {
+      drawTableAddButton(
+        in: context,
+        rect: geometry.addColumnButtonRect,
+        fill: defaultFill,
+        border: borderColor,
+        stroke: iconColor)
+    }
+    for (rowIndex, handleRect) in geometry.rowHandleRects.enumerated()
+    where handleRect.width > 0 && handleRect.height > 0 && handleRect.intersects(rect) {
+      let isSelectedRow =
+        tableCellSelection.map {
+          $0.tableStartParagraph == geometry.tableStartParagraph
+            && $0.rowRange.contains(rowIndex)
+            && $0.selectedColumnCount == geometry.columnCount
+        } ?? false
+      let isDraggedRow =
+        activeTableReorderDrag.map {
+          $0.axis == .row
+            && $0.tableStartParagraph == geometry.tableStartParagraph
+            && $0.sourceIndex == rowIndex
+        } ?? false
+      let isHighlighted = isSelectedRow || isDraggedRow
+      drawTableHandle(
+        in: context,
+        rect: handleRect,
+        isHorizontal: false,
+        fill: isHighlighted ? activeFill : defaultFill,
+        border: isHighlighted ? activeFill : borderColor,
+        grip: isHighlighted ? activeIconColor : iconColor)
+    }
+    for (columnIndex, handleRect) in geometry.columnHandleRects.enumerated()
+    where handleRect.width > 0 && handleRect.height > 0 && handleRect.intersects(rect) {
+      let isSelectedColumn =
+        tableCellSelection.map {
+          $0.tableStartParagraph == geometry.tableStartParagraph
+            && $0.columnRange.contains(columnIndex)
+            && $0.selectedRowCount == geometry.rowCount
+        } ?? false
+      let isDraggedColumn =
+        activeTableReorderDrag.map {
+          $0.axis == .column
+            && $0.tableStartParagraph == geometry.tableStartParagraph
+            && $0.sourceIndex == columnIndex
+        } ?? false
+      let isHighlighted = isSelectedColumn || isDraggedColumn
+      drawTableHandle(
+        in: context,
+        rect: handleRect,
+        isHorizontal: true,
+        fill: isHighlighted ? activeFill : defaultFill,
+        border: isHighlighted ? activeFill : borderColor,
+        grip: isHighlighted ? activeIconColor : iconColor)
+    }
+    if let drag = activeTableReorderDrag,
+      drag.hasMoved,
+      drag.tableStartParagraph == geometry.tableStartParagraph
+    {
+      drawTableReorderIndicator(in: context, rect: rect, geometry: geometry, drag: drag)
+    }
+  }
+
+  private func drawTableAddButton(
+    in context: CGContext,
+    rect: CGRect,
+    fill: CGColor,
+    border: CGColor,
+    stroke: CGColor
+  ) {
+    let radius = min(4, rect.width / 2, rect.height / 2)
+    let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    context.saveGState()
+    context.setFillColor(fill)
+    context.addPath(path)
+    context.fillPath()
+    context.setStrokeColor(border)
+    context.setLineWidth(1)
+    context.addPath(path)
+    context.strokePath()
+    let arm = min(4, min(rect.width, rect.height) * 0.25)
+    context.setStrokeColor(stroke)
+    context.setLineWidth(1.3)
+    context.setLineCap(.round)
+    context.move(to: CGPoint(x: rect.midX - arm, y: rect.midY))
+    context.addLine(to: CGPoint(x: rect.midX + arm, y: rect.midY))
+    context.move(to: CGPoint(x: rect.midX, y: rect.midY - arm))
+    context.addLine(to: CGPoint(x: rect.midX, y: rect.midY + arm))
+    context.strokePath()
+    context.restoreGState()
+  }
+
+  private func drawTableHandle(
+    in context: CGContext,
+    rect: CGRect,
+    isHorizontal: Bool,
+    fill: CGColor,
+    border: CGColor,
+    grip: CGColor
+  ) {
+    let radius = min(3, rect.width / 2, rect.height / 2)
+    let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    context.saveGState()
+    context.setFillColor(fill)
+    context.addPath(path)
+    context.fillPath()
+    context.setStrokeColor(border)
+    context.setLineWidth(1)
+    context.addPath(path)
+    context.strokePath()
+    context.setStrokeColor(grip)
+    context.setLineWidth(1.2)
+    context.setLineCap(.round)
+    if isHorizontal {
+      let halfSpan = min(4, max(1, rect.width / 2 - 3))
+      context.move(to: CGPoint(x: rect.midX - halfSpan, y: rect.midY - 1.5))
+      context.addLine(to: CGPoint(x: rect.midX + halfSpan, y: rect.midY - 1.5))
+      context.move(to: CGPoint(x: rect.midX - halfSpan, y: rect.midY + 1.5))
+      context.addLine(to: CGPoint(x: rect.midX + halfSpan, y: rect.midY + 1.5))
+    } else {
+      let halfSpan = min(4, max(1, rect.height / 2 - 3))
+      context.move(to: CGPoint(x: rect.midX - 1.5, y: rect.midY - halfSpan))
+      context.addLine(to: CGPoint(x: rect.midX - 1.5, y: rect.midY + halfSpan))
+      context.move(to: CGPoint(x: rect.midX + 1.5, y: rect.midY - halfSpan))
+      context.addLine(to: CGPoint(x: rect.midX + 1.5, y: rect.midY + halfSpan))
+    }
+    context.strokePath()
+    context.restoreGState()
+  }
+
+  private func drawTableReorderIndicator(
+    in context: CGContext,
+    rect: CGRect,
+    geometry: EditorTableControlGeometry,
+    drag: ActiveTableReorderDrag
+  ) {
+    let indicatorRect: CGRect
+    switch drag.axis {
+    case .row:
+      guard drag.targetIndex >= 1, drag.targetIndex < geometry.cellRects.count,
+        let targetCell = geometry.cellRects[drag.targetIndex].first
+      else { return }
+      let lineY = drag.targetIndex < drag.sourceIndex ? targetCell.minY : targetCell.maxY
+      indicatorRect = CGRect(
+        x: geometry.tableFrame.minX, y: lineY - 1, width: geometry.tableFrame.width, height: 2)
+    case .column:
+      guard let firstRow = geometry.cellRects.first,
+        drag.targetIndex >= 0, drag.targetIndex < firstRow.count
+      else { return }
+      let targetCell = firstRow[drag.targetIndex]
+      let lineX = drag.targetIndex < drag.sourceIndex ? targetCell.minX : targetCell.maxX
+      indicatorRect = CGRect(
+        x: lineX - 1, y: geometry.tableFrame.minY, width: 2, height: geometry.tableFrame.height)
+    }
+    guard indicatorRect.intersects(rect) else { return }
+    context.saveGState()
+    context.setFillColor(layout.theme.accentColor)
+    context.fill(indicatorRect)
+    context.restoreGState()
+  }
+
+  private func addTableControlCursorRects() {
+    guard model.document.count > 0 else { return }
+    let visible = layout.visibleRange(visibleRect)
+    let upperBound = min(visible.upperBound, model.document.count - 1)
+    var position = visible.lowerBound
+    while position <= upperBound {
+      guard model.document.paragraphs[position].content.block.kind.isTable,
+        let geometry = layout.tableControlGeometry(forTableAt: position)
+      else {
+        position += 1
+        continue
+      }
+      for boundaryRect in geometry.columnBoundaryRects
+      where boundaryRect.width > 0 && boundaryRect.intersects(visibleRect) {
+        addCursorRect(boundaryRect, cursor: .resizeLeftRight)
+      }
+      position = max(position + 1, geometry.tableEndParagraph + 1)
+    }
+    guard let activeGeometry = activeTableControlGeometry() else { return }
+    if activeGeometry.addRowButtonRect.intersects(visibleRect) {
+      addCursorRect(activeGeometry.addRowButtonRect, cursor: .pointingHand)
+    }
+    if activeGeometry.addColumnButtonRect.intersects(visibleRect) {
+      addCursorRect(activeGeometry.addColumnButtonRect, cursor: .pointingHand)
+    }
+    for handleRect in activeGeometry.rowHandleRects
+    where handleRect.width > 0 && handleRect.intersects(visibleRect) {
+      addCursorRect(handleRect, cursor: .pointingHand)
+    }
+    for handleRect in activeGeometry.columnHandleRects
+    where handleRect.width > 0 && handleRect.intersects(visibleRect) {
+      addCursorRect(handleRect, cursor: .pointingHand)
+    }
+  }
+
+  @discardableResult
+  private func didClickTableControl(at point: CGPoint) -> Bool {
+    guard let hit = layout.tableControlHit(at: point) else { return false }
+    switch hit {
+    case .columnResizeBoundary(let tableStartParagraph, let columnIndex):
+      return beginTableColumnResizeDrag(
+        tableStartParagraph: tableStartParagraph, columnIndex: columnIndex, at: point)
+    case .addRow(let tableStartParagraph):
+      guard activeTableStartParagraph() == tableStartParagraph else { return false }
+      edit {
+        _ = EditorTableOperations.appendRow(
+          inTableAt: tableStartParagraph, in: model, isReadOnly: isReadOnly)
+      }
+      return true
+    case .addColumn(let tableStartParagraph):
+      guard activeTableStartParagraph() == tableStartParagraph else { return false }
+      edit {
+        _ = EditorTableOperations.appendColumn(
+          inTableAt: tableStartParagraph, in: model, isReadOnly: isReadOnly)
+      }
+      return true
+    case .rowHandle(let tableStartParagraph, let rowIndex):
+      guard activeTableStartParagraph() == tableStartParagraph else { return false }
+      return beginTableRowHandleInteraction(
+        tableStartParagraph: tableStartParagraph, rowIndex: rowIndex, at: point)
+    case .columnHandle(let tableStartParagraph, let columnIndex):
+      guard activeTableStartParagraph() == tableStartParagraph else { return false }
+      return beginTableColumnHandleInteraction(
+        tableStartParagraph: tableStartParagraph, columnIndex: columnIndex, at: point)
+    }
+  }
+
+  private func beginTableColumnResizeDrag(
+    tableStartParagraph: Int,
+    columnIndex: Int,
+    at point: CGPoint
+  ) -> Bool {
+    guard let geometry = layout.tableControlGeometry(forTableAt: tableStartParagraph),
+      columnIndex >= 0, columnIndex < geometry.columnCount
+    else { return false }
+    flushExport()
+    let explicitWidths = EditorTableOperations.columnWidths(
+      in: model, at: TextPosition(paragraph: tableStartParagraph, offset: 0))
+    let existingWidth = explicitWidths.flatMap { columnIndex < $0.count ? $0[columnIndex] : nil }
+    let columnWidths = layout.tableColumnWidths(forTableAt: geometry.tableStartParagraph)
+    let measuredWidth: CGFloat
+    if let columnWidths, columnIndex < columnWidths.count {
+      measuredWidth = columnWidths[columnIndex]
+    } else {
+      measuredWidth = CGFloat(BlockStyle.minimumTableColumnWidth)
+    }
+    let minWidth = CGFloat(BlockStyle.minimumTableColumnWidth)
+    let maxWidth = CGFloat(BlockStyle.maximumTableColumnWidth)
+    let initialWidth = max(minWidth, min(maxWidth, existingWidth ?? measuredWidth))
+    activeTableColumnResizeDrag = ActiveTableColumnResizeDrag(
+      tableStartParagraph: tableStartParagraph,
+      headerParagraphID: geometry.headerParagraphID,
+      columnIndex: columnIndex,
+      startPoint: point,
+      initialWidth: initialWidth,
+      currentWidth: initialWidth)
+    needsDisplay = true
+    return true
+  }
+
+  private func updateTableColumnResizeDrag(to point: CGPoint) {
+    guard var drag = activeTableColumnResizeDrag else { return }
+    let deltaX = point.x - drag.startPoint.x
+    let minWidth = CGFloat(BlockStyle.minimumTableColumnWidth)
+    let maxWidth = CGFloat(BlockStyle.maximumTableColumnWidth)
+    let nextWidth = max(minWidth, min(maxWidth, (drag.initialWidth + deltaX).rounded()))
+    drag.currentWidth = nextWidth
+    activeTableColumnResizeDrag = drag
+    _ = tableColumnResizer.previewColumnWidth(
+      nextWidth,
+      atColumn: drag.columnIndex,
+      inTableAt: drag.tableStartParagraph,
+      in: model,
+      layout: layout,
+      visibleRect: viewportVisibleRect,
+      isReadOnly: isReadOnly)
+    refreshAfterTableControlChange()
+  }
+
+  private func endTableColumnResizeDrag() {
+    guard let drag = activeTableColumnResizeDrag else { return }
+    activeTableColumnResizeDrag = nil
+    guard tableColumnResizer.isPreviewing(headerParagraphID: drag.headerParagraphID) else {
+      needsDisplay = true
+      onBridgeStateChange?()
+      return
+    }
+    var outcome: EditorCommandOutcome = .rejected(.noChange)
+    isCommittingTableColumnResize = true
+    defer { isCommittingTableColumnResize = false }
+    edit {
+      outcome = tableColumnResizer.commitColumnWidth(
+        drag.currentWidth,
+        atColumn: drag.columnIndex,
+        inTableAt: drag.tableStartParagraph,
+        in: model,
+        layout: layout,
+        isReadOnly: isReadOnly)
+    }
+    if !outcome.isApplied {
+      _ = tableColumnResizer.cancelPreview(
+        forHeaderParagraphID: drag.headerParagraphID, layout: layout)
+      refreshAfterTableControlChange()
+    }
+  }
+
+  private func cancelTableColumnResizeDrag() {
+    guard let drag = activeTableColumnResizeDrag else { return }
+    activeTableColumnResizeDrag = nil
+    _ = tableColumnResizer.cancelPreview(
+      forHeaderParagraphID: drag.headerParagraphID,
+      layout: layout)
+    refreshAfterTableControlChange()
+  }
+
+  private func cancelAllTableColumnPreviews() {
+    activeTableColumnResizeDrag = nil
+    tableColumnResizer.cancelAllPreviews(layout: layout)
+  }
+
+  private func beginTableRowHandleInteraction(
+    tableStartParagraph: Int,
+    rowIndex: Int,
+    at point: CGPoint
+  ) -> Bool {
+    guard let geometry = layout.tableControlGeometry(forTableAt: tableStartParagraph),
+      rowIndex >= 0, rowIndex < geometry.rowCount
+    else { return false }
+    if let startPosition = tableCellStartPosition(
+      tableStartParagraph: tableStartParagraph, row: rowIndex, column: 0)
+    {
+      model.setCaret(startPosition)
+    }
+    tableCellSelection = EditorTableCellSelection.row(
+      rowIndex, columnCount: geometry.columnCount, tableStartParagraph: tableStartParagraph)
+    if rowIndex > 0 {
+      activeTableReorderDrag = ActiveTableReorderDrag(
+        axis: .row,
+        tableStartParagraph: tableStartParagraph,
+        sourceIndex: rowIndex,
+        startPoint: point,
+        targetIndex: rowIndex,
+        hasMoved: false)
+    }
+    onSelectionChange?()
+    return true
+  }
+
+  private func beginTableColumnHandleInteraction(
+    tableStartParagraph: Int,
+    columnIndex: Int,
+    at point: CGPoint
+  ) -> Bool {
+    guard let geometry = layout.tableControlGeometry(forTableAt: tableStartParagraph),
+      columnIndex >= 0, columnIndex < geometry.columnCount
+    else { return false }
+    if let startPosition = tableCellStartPosition(
+      tableStartParagraph: tableStartParagraph, row: 0, column: columnIndex)
+    {
+      model.setCaret(startPosition)
+    }
+    tableCellSelection = EditorTableCellSelection.column(
+      columnIndex, rowCount: geometry.rowCount, tableStartParagraph: tableStartParagraph)
+    activeTableReorderDrag = ActiveTableReorderDrag(
+      axis: .column,
+      tableStartParagraph: tableStartParagraph,
+      sourceIndex: columnIndex,
+      startPoint: point,
+      targetIndex: columnIndex,
+      hasMoved: false)
+    onSelectionChange?()
+    return true
+  }
+
+  private func updateTableReorderDrag(to point: CGPoint) {
+    guard var drag = activeTableReorderDrag,
+      let geometry = layout.tableControlGeometry(forTableAt: drag.tableStartParagraph)
+    else { return }
+    switch drag.axis {
+    case .row:
+      if !drag.hasMoved, abs(point.y - drag.startPoint.y) >= 4 {
+        drag.hasMoved = true
+      }
+      if drag.hasMoved {
+        drag.targetIndex = targetRowIndex(forY: point.y, in: geometry)
+      }
+    case .column:
+      if !drag.hasMoved, abs(point.x - drag.startPoint.x) >= 4 {
+        drag.hasMoved = true
+      }
+      if drag.hasMoved {
+        drag.targetIndex = targetColumnIndex(forX: point.x, in: geometry)
+      }
+    }
+    activeTableReorderDrag = drag
+    needsDisplay = true
+  }
+
+  private func endTableReorderDrag() {
+    guard let drag = activeTableReorderDrag else { return }
+    activeTableReorderDrag = nil
+    guard drag.hasMoved, drag.targetIndex != drag.sourceIndex else {
+      needsDisplay = true
+      return
+    }
+    switch drag.axis {
+    case .row:
+      edit {
+        _ = EditorTableOperations.moveRow(
+          from: drag.sourceIndex,
+          to: drag.targetIndex,
+          inTableAt: drag.tableStartParagraph,
+          in: model,
+          isReadOnly: isReadOnly)
+      }
+    case .column:
+      edit {
+        _ = EditorTableOperations.moveColumn(
+          from: drag.sourceIndex,
+          to: drag.targetIndex,
+          inTableAt: drag.tableStartParagraph,
+          in: model,
+          isReadOnly: isReadOnly)
+      }
+    }
+  }
+
+  private func cancelTableReorderDrag() {
+    guard activeTableReorderDrag != nil else { return }
+    activeTableReorderDrag = nil
+    needsDisplay = true
+  }
+
+  private func targetRowIndex(forY y: CGFloat, in geometry: EditorTableControlGeometry) -> Int {
+    guard geometry.rowCount > 1 else { return 0 }
+    var bestRow = 1
+    var bestDistance = CGFloat.greatestFiniteMagnitude
+    for rowIndex in 1..<geometry.rowCount where rowIndex < geometry.cellRects.count {
+      guard let rowCell = geometry.cellRects[rowIndex].first else { continue }
+      if y >= rowCell.minY, y <= rowCell.maxY {
+        return rowIndex
+      }
+      let distance = abs(y - rowCell.midY)
+      if distance < bestDistance {
+        bestDistance = distance
+        bestRow = rowIndex
+      }
+    }
+    return bestRow
+  }
+
+  private func targetColumnIndex(forX x: CGFloat, in geometry: EditorTableControlGeometry) -> Int {
+    guard let firstRow = geometry.cellRects.first, !firstRow.isEmpty else { return 0 }
+    var bestColumn = 0
+    var bestDistance = CGFloat.greatestFiniteMagnitude
+    for columnIndex in firstRow.indices {
+      let cellRect = firstRow[columnIndex]
+      guard cellRect.width > 0 else { continue }
+      if x >= cellRect.minX, x <= cellRect.maxX {
+        return columnIndex
+      }
+      let distance = abs(x - cellRect.midX)
+      if distance < bestDistance {
+        bestDistance = distance
+        bestColumn = columnIndex
+      }
+    }
+    return bestColumn
+  }
+
+  private func didShiftClickTableCellSelection(
+    at point: CGPoint,
+    position: TextPosition
+  ) -> Bool {
+    guard let targetCell = layout.tableCellCoordinate(at: point) else { return false }
+    if let existing = tableCellSelection,
+      existing.tableStartParagraph == targetCell.tableStartParagraph
+    {
+      model.setCaret(position)
+      tableCellSelection = EditorTableCellSelection(
+        tableStartParagraph: existing.tableStartParagraph,
+        anchorRow: existing.anchorRow,
+        anchorColumn: existing.anchorColumn,
+        headRow: targetCell.rowIndex,
+        headColumn: targetCell.columnIndex)
+      activeTableCellSelectionDrag = ActiveTableCellSelectionDrag(
+        tableStartParagraph: existing.tableStartParagraph,
+        anchorRow: existing.anchorRow,
+        anchorColumn: existing.anchorColumn,
+        isCrossCell: true)
+      isDragging = true
+      dragAnchor = nil
+      onSelectionChange?()
+      return true
+    }
+    guard
+      let anchorCoord = EditorTableOperations.cellCoordinate(
+        in: model, at: model.anchor ?? model.caret),
+      anchorCoord.tableStartParagraph == targetCell.tableStartParagraph,
+      anchorCoord.rowIndex != targetCell.rowIndex
+        || anchorCoord.columnIndex != targetCell.columnIndex
+    else {
+      return false
+    }
+    model.setCaret(position)
+    tableCellSelection = EditorTableCellSelection(
+      tableStartParagraph: anchorCoord.tableStartParagraph,
+      anchorRow: anchorCoord.rowIndex,
+      anchorColumn: anchorCoord.columnIndex,
+      headRow: targetCell.rowIndex,
+      headColumn: targetCell.columnIndex)
+    activeTableCellSelectionDrag = ActiveTableCellSelectionDrag(
+      tableStartParagraph: anchorCoord.tableStartParagraph,
+      anchorRow: anchorCoord.rowIndex,
+      anchorColumn: anchorCoord.columnIndex,
+      isCrossCell: true)
+    isDragging = true
+    dragAnchor = nil
+    onSelectionChange?()
+    return true
+  }
+
+  private func updateTableCellSelectionDrag(to point: CGPoint) -> Bool {
+    guard var drag = activeTableCellSelectionDrag else { return false }
+    if let targetCell = layout.tableCellCoordinate(at: point),
+      targetCell.tableStartParagraph == drag.tableStartParagraph
+    {
+      let isDifferentCell =
+        targetCell.rowIndex != drag.anchorRow || targetCell.columnIndex != drag.anchorColumn
+      guard drag.isCrossCell || isDifferentCell else {
+        return false
+      }
+      drag.isCrossCell = true
+      activeTableCellSelectionDrag = drag
+      if model.selection != nil {
+        model.setCaret(layout.position(at: point))
+      }
+      tableCellSelection = EditorTableCellSelection(
+        tableStartParagraph: drag.tableStartParagraph,
+        anchorRow: drag.anchorRow,
+        anchorColumn: drag.anchorColumn,
+        headRow: targetCell.rowIndex,
+        headColumn: targetCell.columnIndex)
+      return true
+    }
+    guard drag.isCrossCell,
+      let geometry = layout.tableControlGeometry(forTableAt: drag.tableStartParagraph)
+    else {
+      activeTableCellSelectionDrag = nil
+      return false
+    }
+    let clampedX = min(max(point.x, geometry.tableFrame.minX + 1), geometry.tableFrame.maxX - 1)
+    let clampedY = min(max(point.y, geometry.tableFrame.minY + 1), geometry.tableFrame.maxY - 1)
+    if let clampedCell = layout.tableCellCoordinate(at: CGPoint(x: clampedX, y: clampedY)),
+      clampedCell.tableStartParagraph == drag.tableStartParagraph
+    {
+      tableCellSelection = EditorTableCellSelection(
+        tableStartParagraph: drag.tableStartParagraph,
+        anchorRow: drag.anchorRow,
+        anchorColumn: drag.anchorColumn,
+        headRow: clampedCell.rowIndex,
+        headColumn: clampedCell.columnIndex)
+    }
+    return true
+  }
+
+  private func tableCellStartPosition(
+    tableStartParagraph: Int,
+    row: Int,
+    column: Int
+  ) -> TextPosition? {
+    guard row >= 0, column >= 0 else { return nil }
+    let paragraphIndex = row == 0 ? tableStartParagraph : tableStartParagraph + 1 + row
+    guard paragraphIndex >= 0, paragraphIndex < model.document.count else { return nil }
+    guard
+      let coordinate = EditorTableOperations.cellCoordinate(
+        in: model, at: TextPosition(paragraph: paragraphIndex, offset: 0)),
+      coordinate.tableStartParagraph == tableStartParagraph,
+      coordinate.rowIndex == row
+    else { return nil }
+    let text = model.document.paragraphs[paragraphIndex].content.text
+    let ranges = TableCellLayout.cellRanges(text)
+    guard !ranges.isEmpty else { return TextPosition(paragraph: paragraphIndex, offset: 0) }
+    let clampedColumn = min(column, ranges.count - 1)
+    return TextPosition(paragraph: paragraphIndex, offset: ranges[clampedColumn].lowerBound)
+  }
+
   private func drawBlockHighlight(in context: CGContext, rect: CGRect) {
     guard let range = highlightedBlockRange, model.document.count > 0 else { return }
     let lower = max(0, range.lowerBound)
@@ -1688,12 +2872,15 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   private func updateCaret() {
     let isFocused = window?.firstResponder === self && window?.isKeyWindow == true
-    let showsCaret = !isReadOnly && isFocused && model.selection == nil
-    caretLayer.isHidden = !showsCaret
-    guard showsCaret else { return }
+    guard shouldDisplayCaret(isFocused: isFocused) else {
+      caretLayer.isHidden = true
+      return
+    }
+    let frame = caretRect
+    caretLayer.isHidden = false
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    caretLayer.frame = caretRect
+    caretLayer.frame = frame
     CATransaction.commit()
     caretLayer.removeAnimation(forKey: "blink")
     let blink = CAKeyframeAnimation(keyPath: "opacity")
@@ -1707,23 +2894,62 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   private func windowKeyChanged() { updateCaret() }
 
+  private static func isStructuralBoundary(_ kind: BlockKind) -> Bool {
+    switch kind {
+    case .tableHeader, .tableDelimiter, .tableRow, .fence, .alert, .rule, .attachment:
+      true
+    case .paragraph, .heading, .bullet, .ordered, .code:
+      false
+    }
+  }
+
   private func deleteTo(_ target: () -> TextPosition) {
+    guard !isReadOnly, model.marked == nil else { return }
     edit {
       if model.selection == nil {
+        let caret = model.caret
         let destination = target()
-        if destination != model.caret { model.select(anchor: model.caret, head: destination) }
+        if destination == caret { return }
+        if destination.paragraph != caret.paragraph {
+          let low = min(caret.paragraph, destination.paragraph)
+          let high = max(caret.paragraph, destination.paragraph)
+          let crossesStructural = (low...high).contains { index in
+            guard index >= 0, index < model.document.count else { return false }
+            return Self.isStructuralBoundary(model.document.paragraphs[index].content.block.kind)
+          }
+          if crossesStructural {
+            let isForward = destination > caret
+            let currentLength = model.document.paragraphs[caret.paragraph].length
+            let edgeOffset = isForward ? currentLength : 0
+            if caret.offset == edgeOffset {
+              if isForward {
+                model.deleteForward()
+              } else {
+                model.deleteBackward()
+              }
+            } else {
+              let clamped = TextPosition(paragraph: caret.paragraph, offset: edgeOffset)
+              model.select(anchor: caret, head: clamped)
+              model.deleteSelection()
+            }
+            return
+          }
+        }
+        model.select(anchor: caret, head: destination)
       }
       if model.selection != nil { model.deleteSelection() }
     }
   }
 
   private func move(forward: Bool, extending: Bool) {
+    tableCellSelection = nil
     finishMarkedText()
     model.moveHorizontally(forward: forward, extending: extending)
     selectionChanged()
   }
 
   private func moveVertically(up: Bool, extending: Bool) {
+    tableCellSelection = nil
     finishMarkedText()
     if !extending, let range = model.selection {
       model.setCaret(up ? range.start : range.end)
@@ -1739,17 +2965,23 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 
   private func moveWord(forward: Bool, extending: Bool) {
+    tableCellSelection = nil
+    finishMarkedText()
     model.setCaret(wordBoundary(from: model.caret, forward: forward), extending: extending)
     selectionChanged()
   }
 
   private func moveLine(end: Bool, extending: Bool) {
+    tableCellSelection = nil
+    finishMarkedText()
     let target = layout.lineBoundary(of: model.caret, upstream: isUpstream, end: end)
     model.setCaret(target.position, extending: extending)
     selectionChanged(upstream: target.upstream)
   }
 
   private func moveParagraphEdge(end: Bool, extending: Bool) {
+    tableCellSelection = nil
+    finishMarkedText()
     let caret = model.caret
     let length = model.document.paragraphs[caret.paragraph].length
     var target = TextPosition(paragraph: caret.paragraph, offset: end ? length : 0)
@@ -1765,6 +2997,8 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 
   private func moveDocumentEdge(end: Bool, extending: Bool) {
+    tableCellSelection = nil
+    finishMarkedText()
     let last = model.document.count - 1
     model.setCaret(
       end
@@ -1774,6 +3008,8 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 
   private func movePage(up: Bool, extending: Bool) {
+    tableCellSelection = nil
+    finishMarkedText()
     let height = max(40, visibleRect.height - 40)
     let caret = caretRect
     let x = goalX ?? caret.minX
@@ -1792,14 +3028,15 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
 
   private func wordBoundary(from position: TextPosition, forward: Bool) -> TextPosition {
     let text = model.document.paragraphs[position.paragraph].content.string as NSString
+    let offset = min(max(0, position.offset), text.length)
     if forward {
-      if position.offset >= text.length {
+      if offset >= text.length {
         return position.paragraph + 1 < model.document.count
           ? TextPosition(paragraph: position.paragraph + 1, offset: 0) : position
       }
       var result = text.length
       text.enumerateSubstrings(
-        in: NSRange(location: position.offset, length: text.length - position.offset),
+        in: NSRange(location: offset, length: text.length - offset),
         options: .byWords
       ) { _, range, _, stop in
         result = range.location + range.length
@@ -1807,7 +3044,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       }
       return TextPosition(paragraph: position.paragraph, offset: result)
     }
-    if position.offset == 0 {
+    if offset == 0 {
       guard position.paragraph > 0 else { return position }
       return TextPosition(
         paragraph: position.paragraph - 1,
@@ -1815,7 +3052,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     }
     var result = 0
     text.enumerateSubstrings(
-      in: NSRange(location: 0, length: position.offset), options: [.byWords, .reverse]
+      in: NSRange(location: 0, length: offset), options: [.byWords, .reverse]
     ) { _, range, _, stop in
       result = range.location
       stop.pointee = true
@@ -1829,6 +3066,27 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 
   private func copySelectionToPasteboard() -> Bool {
+    if let cellSelection = tableCellSelection {
+      guard
+        let rect = EditorTableOperations.readCellRect(
+          in: model,
+          tableStartParagraph: cellSelection.tableStartParagraph,
+          rowRange: cellSelection.rowRange,
+          columnRange: cellSelection.columnRange)
+      else {
+        return false
+      }
+      let formatted = EditorTableClipboardFormatter.format(
+        rows: rect.rows,
+        includesHeaderRow: rect.includesHeader,
+        alignments: rect.alignments)
+      pasteboard.clearContents()
+      let hasCopiedPlainText = pasteboard.setString(formatted.plainTextTSV, forType: .string)
+      let hasCopiedHTML = pasteboard.setString(formatted.html, forType: .html)
+      let hasCopiedMarkdown = pasteboard.setString(
+        formatted.markdown, forType: Self.markdownPasteboardType)
+      return hasCopiedPlainText && hasCopiedHTML && hasCopiedMarkdown
+    }
     guard let plainText = model.selectedPlainText(), let markdown = model.selectedMarkdown() else {
       return false
     }
@@ -1844,21 +3102,12 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
     return hasCopiedPlainText && hasCopiedMarkdown
   }
 
-  private func pasteboardHTML() -> String? {
-    if let html = pasteboard.string(forType: .html), !html.isEmpty {
-      return html
-    }
-    if let data = pasteboard.data(forType: .html),
-      let html = String(data: data, encoding: .utf8),
-      !html.isEmpty
-    {
-      return html
-    }
-    return nil
-  }
-
   private func makeTableMenuItem() -> NSMenuItem {
-    let title = String(localized: "editor.menu.table", defaultValue: "Table", bundle: .module)
+    let title = localization.resolve(
+      key: "editor.menu.table",
+      defaultValue: "Table",
+      fallback: String(localized: "editor.menu.table", defaultValue: "Table", bundle: .module)
+    )
     let submenu = NSMenu(title: title)
     func add(_ itemTitle: String, _ action: Selector) {
       let entry = NSMenuItem(title: itemTitle, action: action, keyEquivalent: "")
@@ -1867,69 +3116,126 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
       submenu.addItem(entry)
     }
     add(
-      String(
-        localized: "editor.menu.tableInsertRowAbove", defaultValue: "Insert Row Above",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableInsertRowAbove",
+        defaultValue: "Insert Row Above",
+        fallback: String(
+          localized: "editor.menu.tableInsertRowAbove", defaultValue: "Insert Row Above",
+          bundle: .module)
+      ),
       #selector(tableInsertRowAboveAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableInsertRowBelow", defaultValue: "Insert Row Below",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableInsertRowBelow",
+        defaultValue: "Insert Row Below",
+        fallback: String(
+          localized: "editor.menu.tableInsertRowBelow", defaultValue: "Insert Row Below",
+          bundle: .module)
+      ),
       #selector(tableInsertRowBelowAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableDeleteRow", defaultValue: "Delete Row", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableDeleteRow",
+        defaultValue: "Delete Row",
+        fallback: String(
+          localized: "editor.menu.tableDeleteRow", defaultValue: "Delete Row", bundle: .module)
+      ),
       #selector(tableDeleteRowAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableMoveRowUp", defaultValue: "Move Row Up", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableMoveRowUp",
+        defaultValue: "Move Row Up",
+        fallback: String(
+          localized: "editor.menu.tableMoveRowUp", defaultValue: "Move Row Up", bundle: .module)
+      ),
       #selector(tableMoveRowUpAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableMoveRowDown", defaultValue: "Move Row Down", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableMoveRowDown",
+        defaultValue: "Move Row Down",
+        fallback: String(
+          localized: "editor.menu.tableMoveRowDown", defaultValue: "Move Row Down", bundle: .module)
+      ),
       #selector(tableMoveRowDownAction(_:)))
     submenu.addItem(.separator())
     add(
-      String(
-        localized: "editor.menu.tableInsertColumnLeft", defaultValue: "Insert Column Left",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableInsertColumnLeft",
+        defaultValue: "Insert Column Left",
+        fallback: String(
+          localized: "editor.menu.tableInsertColumnLeft", defaultValue: "Insert Column Left",
+          bundle: .module)
+      ),
       #selector(tableInsertColumnLeftAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableInsertColumnRight", defaultValue: "Insert Column Right",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableInsertColumnRight",
+        defaultValue: "Insert Column Right",
+        fallback: String(
+          localized: "editor.menu.tableInsertColumnRight", defaultValue: "Insert Column Right",
+          bundle: .module)
+      ),
       #selector(tableInsertColumnRightAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableDeleteColumn", defaultValue: "Delete Column", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableDeleteColumn",
+        defaultValue: "Delete Column",
+        fallback: String(
+          localized: "editor.menu.tableDeleteColumn", defaultValue: "Delete Column", bundle: .module
+        )
+      ),
       #selector(tableDeleteColumnAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableMoveColumnLeft", defaultValue: "Move Column Left",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableMoveColumnLeft",
+        defaultValue: "Move Column Left",
+        fallback: String(
+          localized: "editor.menu.tableMoveColumnLeft", defaultValue: "Move Column Left",
+          bundle: .module)
+      ),
       #selector(tableMoveColumnLeftAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableMoveColumnRight", defaultValue: "Move Column Right",
-        bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableMoveColumnRight",
+        defaultValue: "Move Column Right",
+        fallback: String(
+          localized: "editor.menu.tableMoveColumnRight", defaultValue: "Move Column Right",
+          bundle: .module)
+      ),
       #selector(tableMoveColumnRightAction(_:)))
     submenu.addItem(.separator())
     add(
-      String(
-        localized: "editor.menu.tableAlignLeft", defaultValue: "Align Left", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableAlignLeft",
+        defaultValue: "Align Left",
+        fallback: String(
+          localized: "editor.menu.tableAlignLeft", defaultValue: "Align Left", bundle: .module)
+      ),
       #selector(tableAlignLeftAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableAlignCenter", defaultValue: "Align Center", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableAlignCenter",
+        defaultValue: "Align Center",
+        fallback: String(
+          localized: "editor.menu.tableAlignCenter", defaultValue: "Align Center", bundle: .module)
+      ),
       #selector(tableAlignCenterAction(_:)))
     add(
-      String(
-        localized: "editor.menu.tableAlignRight", defaultValue: "Align Right", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableAlignRight",
+        defaultValue: "Align Right",
+        fallback: String(
+          localized: "editor.menu.tableAlignRight", defaultValue: "Align Right", bundle: .module)
+      ),
       #selector(tableAlignRightAction(_:)))
     submenu.addItem(.separator())
     add(
-      String(
-        localized: "editor.menu.tableDeleteTable", defaultValue: "Delete Table", bundle: .module),
+      localization.resolve(
+        key: "editor.menu.tableDeleteTable",
+        defaultValue: "Delete Table",
+        fallback: String(
+          localized: "editor.menu.tableDeleteTable", defaultValue: "Delete Table", bundle: .module)
+      ),
       #selector(tableDeleteTableAction(_:)))
     let tableItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
     tableItem.submenu = submenu
@@ -2021,7 +3327,7 @@ package final class NoteTextView: NSView, @preconcurrency NSTextInputClient,
   }
 }
 
-extension NoteTextView: @preconcurrency NSWritingToolsCoordinator.Delegate {
+extension NoteTextView: @MainActor NSWritingToolsCoordinator.Delegate {
   // MARK: Contexts
 
   package func writingToolsCoordinator(
@@ -2042,9 +3348,7 @@ extension NoteTextView: @preconcurrency NSWritingToolsCoordinator.Delegate {
     default:
       span = 0..<model.linearLength
     }
-    let units = model.text(
-      from: model.position(linear: span.lowerBound), to: model.position(linear: span.upperBound))
-    let text = NSAttributedString(string: String(decoding: units, as: UTF16.self))
+    let text = makeWritingToolsAttributedString(for: span)
     let focus: NSRange =
       selection.isEmpty
       ? NSRange(location: 0, length: span.count)
@@ -2085,10 +3389,8 @@ extension NoteTextView: @preconcurrency NSWritingToolsCoordinator.Delegate {
       completion(nil)
       return
     }
-    isApplyingWritingTools = true
-    edit { model.replaceText(linear: target, with: replacementText.string) }
-    isApplyingWritingTools = false
-    completion(NSAttributedString(string: replacementText.string))
+    let isApplied = applyWritingToolsReplacement(replacementText, to: target)
+    completion(isApplied ? replacementText : nil)
   }
 
   package func writingToolsCoordinator(
@@ -2244,9 +3546,27 @@ extension NoteTextView: @preconcurrency NSWritingToolsCoordinator.Delegate {
   }
 
   private func isSelectionInTableCell() -> Bool {
-    let targetIndex = model.selection?.start.paragraph ?? model.caret.paragraph
-    guard targetIndex >= 0, targetIndex < model.document.count else { return false }
-    return model.document.paragraphs[targetIndex].content.block.kind.isTableCells
+    guard let selection = model.selection else {
+      let targetIndex = model.caret.paragraph
+      guard targetIndex >= 0, targetIndex < model.document.count else { return false }
+      return model.document.paragraphs[targetIndex].content.block.kind.isTableCells
+    }
+    let start = selection.start.paragraph
+    let end = selection.end.paragraph
+    guard start >= 0, end < model.document.count, start <= end else { return false }
+    let paragraphs = model.document.paragraphs
+    guard paragraphs[start].content.block.kind.isTableCells,
+      paragraphs[end].content.block.kind.isTableCells
+    else { return false }
+    for index in start...end {
+      if case .tableDelimiter = paragraphs[index].content.block.kind {
+        return false
+      }
+      if !paragraphs[index].content.block.kind.isTableCells {
+        return false
+      }
+    }
+    return true
   }
 }
 
@@ -2298,5 +3618,327 @@ extension NoteTextView {
     needsDisplay = true
     window?.invalidateCursorRects(for: self)
     onBridgeStateChange?()
+  }
+
+  package func refreshAfterTableControlChange() {
+    prepareVisible()
+    updateCaret()
+    needsDisplay = true
+    window?.invalidateCursorRects(for: self)
+    onBridgeStateChange?()
+  }
+
+  package func cancelTableInteractions() {
+    cancelAllTableColumnPreviews()
+    activeTableReorderDrag = nil
+    activeTableCellSelectionDrag = nil
+    if tableCellSelection != nil {
+      tableCellSelection = nil
+    }
+  }
+
+  @discardableResult
+  package func scrollTableHorizontally(by deltaX: CGFloat, at point: CGPoint) -> Bool {
+    guard tableOverflowMode == .scroll, layout.count > 0, model.document.count > 0 else {
+      return false
+    }
+    let candidateParagraph = layout.paragraphIndex(atY: point.y)
+    guard let geometry = layout.tableControlGeometry(forTableAt: candidateParagraph),
+      geometry.tableFrame.contains(point),
+      geometry.maxHorizontalScrollOffset > 0
+    else { return false }
+    let previousOffset = geometry.horizontalScrollOffset
+    let updatedOffset = layout.setTableHorizontalOffset(
+      previousOffset - deltaX,
+      forTableAt: geometry.tableStartParagraph)
+    guard abs(updatedOffset - previousOffset) > 0.01 else { return false }
+    needsDisplay = true
+    updateCaret()
+    window?.invalidateCursorRects(for: self)
+    return true
+  }
+
+  package func discardMarkedTextIfNeeded() {
+    guard model.marked != nil else { return }
+    inputContext?.discardMarkedText()
+    model.cancelComposition()
+  }
+
+  package func finishMarkedTextIfNeeded() {
+    finishMarkedText()
+  }
+
+  package func stopWritingToolsIfActive() {
+    if let coordinator = writingToolsCoordinator, coordinator.state != .inactive {
+      coordinator.stopWritingTools()
+    }
+    writingContexts.removeAll()
+  }
+
+  func pasteboardHTML() -> String? {
+    if let html = pasteboard.string(forType: .html), !html.isEmpty {
+      return html
+    }
+    if let data = pasteboard.data(forType: .html),
+      let html = String(data: data, encoding: .utf8),
+      !html.isEmpty
+    {
+      return html
+    }
+    return nil
+  }
+
+  private func updateDropIndicatorLayer() {
+    guard !isReadOnly, model.marked == nil, let position = dropIndicatorPosition,
+      model.document.count > 0
+    else {
+      dropIndicatorLayer.isHidden = true
+      return
+    }
+    let clamped = model.clamped(position)
+    let caret = layout.caretRect(clamped)
+    let lineWidth: CGFloat = 2
+    let lineHeight = max(caret.height, 14)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    dropIndicatorLayer.frame = CGRect(
+      x: caret.minX - lineWidth / 2,
+      y: caret.minY,
+      width: lineWidth,
+      height: lineHeight
+    )
+    dropIndicatorLayer.isHidden = false
+    CATransaction.commit()
+  }
+
+  package func applyInputTraits(_ traits: EditorInputTraits) {
+    let previousSpellChecking = spellCheckingType
+    let previousGrammarChecking = grammarCheckingType
+
+    spellCheckingType = Self.resolvedTrait(traits.spellChecking)
+    grammarCheckingType = Self.resolvedTrait(traits.grammarChecking)
+    autocorrectionType = Self.resolvedTrait(traits.autocorrection)
+    smartQuotesType = Self.resolvedTrait(traits.smartQuotes)
+    smartDashesType = Self.resolvedTrait(traits.smartDashes)
+    smartInsertDeleteType = Self.resolvedTrait(traits.smartInsertDelete)
+    textReplacementType = Self.resolvedTrait(traits.textReplacement)
+    inlinePredictionType = Self.resolvedTrait(traits.inlinePrediction)
+
+    guard
+      spellCheckingType != previousSpellChecking
+        || grammarCheckingType != previousGrammarChecking
+    else { return }
+    annotations.removeAll()
+    needsDisplay = true
+    considerVisibleTextChecking()
+  }
+
+  package func makeWritingToolsAttributedString(for span: Range<Int>) -> NSAttributedString {
+    let clamped = EditorWritingToolsPlanner.clampedLinearRange(span, in: model)
+    guard !clamped.isEmpty else { return NSAttributedString() }
+    let lower = model.position(linear: clamped.lowerBound)
+    let upper = model.position(linear: clamped.upperBound)
+    let units = model.text(from: lower, to: upper)
+    let result = NSMutableAttributedString(string: String(decoding: units, as: UTF16.self))
+    let fontSize = layout.theme.bodySize
+    let baseFont = NSFont.systemFont(ofSize: fontSize)
+    result.addAttribute(.font, value: baseFont, range: NSRange(location: 0, length: result.length))
+
+    for index in lower.paragraph...upper.paragraph {
+      let paragraph = model.document.paragraphs[index]
+      guard !EditorWritingToolsPlanner.isRestrictedBlock(paragraph.content.block.kind) else {
+        continue
+      }
+      let paragraphStart = model.linearStart(of: index)
+      let from = index == lower.paragraph ? lower.offset : 0
+      let to = index == upper.paragraph ? min(upper.offset, paragraph.length) : paragraph.length
+      guard from < to else { continue }
+      let localBounds = from..<to
+
+      for segment in EditorWritingToolsPlanner.fontSegments(
+        in: paragraph.content.spans, bounds: localBounds)
+      {
+        let location = paragraphStart + segment.range.lowerBound - clamped.lowerBound
+        let length = segment.range.count
+        guard location >= 0, length > 0, location <= result.length - length else { continue }
+        let font = Self.styledFont(
+          baseFont: baseFont,
+          size: fontSize,
+          isBold: segment.isBold,
+          isItalic: segment.isItalic,
+          isCode: segment.isCode
+        )
+        result.addAttribute(.font, value: font, range: NSRange(location: location, length: length))
+      }
+
+      for inlineSpan in paragraph.content.spans {
+        let clipped = inlineSpan.range.clamped(to: localBounds)
+        guard !clipped.isEmpty else { continue }
+        let location = paragraphStart + clipped.lowerBound - clamped.lowerBound
+        let length = clipped.count
+        guard location >= 0, length > 0, location <= result.length - length else { continue }
+        let nsRange = NSRange(location: location, length: length)
+        switch inlineSpan.style {
+        case .strike:
+          result.addAttribute(
+            .strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: nsRange)
+        case .link(let urlString, title: _):
+          if let url = URL(string: urlString) {
+            result.addAttribute(.link, value: url, range: nsRange)
+          }
+        default:
+          break
+        }
+      }
+    }
+
+    return result
+  }
+
+  @discardableResult
+  package func applyWritingToolsReplacement(
+    _ replacementText: NSAttributedString, to target: Range<Int>
+  ) -> Bool {
+    guard !isReadOnly else { return false }
+    isApplyingWritingTools = true
+    defer { isApplyingWritingTools = false }
+    let styledLines =
+      Self.hasInlineFormattingAttributes(in: replacementText)
+      ? Self.extractAttributedLines(from: replacementText) : nil
+    var isApplied = false
+    edit {
+      isApplied = EditorWritingToolsPlanner.applyReplacement(
+        plainText: replacementText.string,
+        styledLines: styledLines,
+        to: target,
+        in: model,
+        isReadOnly: isReadOnly
+      )
+    }
+    return isApplied
+  }
+
+  // MARK: - Private methods
+
+  private static func resolvedTrait(_ trait: EditorTextInputTrait) -> NSTextInputTraitType {
+    switch trait {
+    case .automatic: .default
+    case .enabled: .yes
+    case .disabled: .no
+    }
+  }
+
+  private static func styledFont(
+    baseFont: NSFont, size: CGFloat, isBold: Bool, isItalic: Bool, isCode: Bool
+  ) -> NSFont {
+    if isCode {
+      return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+    var traits: NSFontDescriptor.SymbolicTraits = []
+    if isBold { traits.insert(.bold) }
+    if isItalic { traits.insert(.italic) }
+    guard !traits.isEmpty else { return baseFont }
+    let descriptor = baseFont.fontDescriptor.withSymbolicTraits(traits)
+    return NSFont(descriptor: descriptor, size: size) ?? baseFont
+  }
+
+  private static func hasInlineFormattingAttributes(in attributedString: NSAttributedString) -> Bool
+  {
+    let fullRange = NSRange(location: 0, length: attributedString.length)
+    guard fullRange.length > 0 else { return false }
+    var hasFormatting = false
+    attributedString.enumerateAttributes(in: fullRange) { attributes, _, stop in
+      if !extractInlineStyles(from: attributes).isEmpty {
+        hasFormatting = true
+        stop.pointee = true
+      }
+    }
+    return hasFormatting
+  }
+
+  private static func extractInlineStyles(from attributes: [NSAttributedString.Key: Any]) -> Set<
+    InlineStyle
+  > {
+    var styles = Set<InlineStyle>()
+    if let font = attributes[.font] as? NSFont {
+      let traits = font.fontDescriptor.symbolicTraits
+      if traits.contains(.monoSpace) || font.isFixedPitch {
+        styles.insert(.code)
+      } else {
+        if traits.contains(.bold) { styles.insert(.bold) }
+        if traits.contains(.italic) { styles.insert(.italic) }
+      }
+    }
+    if let strike = attributes[.strikethroughStyle] as? Int, strike != 0 {
+      styles.insert(.strike)
+    } else if let strikeNumber = attributes[.strikethroughStyle] as? NSNumber,
+      strikeNumber.intValue != 0
+    {
+      styles.insert(.strike)
+    }
+    if let url = attributes[.link] as? URL {
+      let raw = url.absoluteString
+      if !raw.isEmpty {
+        styles.insert(.link(raw, title: nil))
+      }
+    } else if let raw = attributes[.link] as? String, !raw.isEmpty {
+      styles.insert(.link(raw, title: nil))
+    }
+    return styles
+  }
+
+  private static func extractAttributedLines(
+    from attributedString: NSAttributedString
+  ) -> [EditorWritingToolsPlanner.StyledLine] {
+    let string = attributedString.string as NSString
+    let total = string.length
+    var lines: [EditorWritingToolsPlanner.StyledLine] = []
+    var lineStart = 0
+    var index = 0
+
+    func appendLine(from start: Int, to end: Int) {
+      let length = end - start
+      var units = [UInt16](repeating: 0, count: length)
+      if length > 0 {
+        string.getCharacters(&units, range: NSRange(location: start, length: length))
+      }
+      var spans: [InlineSpan] = []
+      if length > 0 {
+        attributedString.enumerateAttributes(
+          in: NSRange(location: start, length: length)
+        ) { attributes, subrange, _ in
+          let styles = extractInlineStyles(from: attributes)
+          guard !styles.isEmpty else { return }
+          let localLower = subrange.location - start
+          let localUpper = localLower + subrange.length
+          guard localLower >= 0, localUpper <= length, localLower < localUpper else { return }
+          for style in styles {
+            spans.append(InlineSpan(localLower..<localUpper, style))
+          }
+        }
+      }
+      lines.append(EditorWritingToolsPlanner.StyledLine(units: units, spans: spans))
+    }
+
+    while index < total {
+      let codeUnit = string.character(at: index)
+      if codeUnit == 0x0D {
+        appendLine(from: lineStart, to: index)
+        if index + 1 < total && string.character(at: index + 1) == 0x0A {
+          index += 2
+        } else {
+          index += 1
+        }
+        lineStart = index
+      } else if codeUnit == 0x0A {
+        appendLine(from: lineStart, to: index)
+        index += 1
+        lineStart = index
+      } else {
+        index += 1
+      }
+    }
+    appendLine(from: lineStart, to: total)
+    return lines
   }
 }

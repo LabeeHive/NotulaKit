@@ -88,7 +88,7 @@ public enum EditorAlertOperations {
       ) != nil ? .applied : .rejected(.noChange)
     }
 
-    if touchesUnknownCallout(in: targetRange, in: model.document) {
+    if hasUnsupportedSelection(targetRange, in: model) {
       return .rejected(.unsupportedContext)
     }
 
@@ -96,6 +96,16 @@ public enum EditorAlertOperations {
     let firstIndex = targetRange.lowerBound
     let firstParagraph = paragraphs[firstIndex]
     let hadLeadingBOM = firstIndex == 0 && firstParagraph.content.hasLeadingBOM
+    let isConvertingWholeQuoteFromStart =
+      model.selection == nil
+      && firstParagraph.content.block.quote > 0
+      && (firstIndex == 0 || paragraphs[firstIndex - 1].content.block.quote == 0)
+    let boundarySeparators = EditorBlockBoundary.quoteBoundarySeparatorOperations(
+      around: targetRange,
+      in: paragraphs,
+      document: model.document,
+      includeExistingQuoteBoundaries: true,
+      separateFollowingQuote: !isConvertingWholeQuoteFromStart)
 
     for index in targetRange {
       let paragraph = paragraphs[index]
@@ -106,7 +116,12 @@ public enum EditorAlertOperations {
         var updated =
           needsQuote
           ? paragraph.content.withBlock(
-            BlockStyle(kind: block.kind, depth: block.depth, quote: 1))
+            BlockStyle(
+              kind: block.kind,
+              depth: block.depth,
+              quote: 1,
+              hardBreak: block.hardBreak,
+              isListContinuation: block.isListContinuation))
           : paragraph.content
         if needsClearBOM {
           updated.hasLeadingBOM = false
@@ -122,6 +137,12 @@ public enum EditorAlertOperations {
       .insertParagraphs(
         afterID: afterID,
         items: [ParagraphItem(id: model.document.allocateID(), content: headerContent)]))
+    if let beforeSeparator = boundarySeparators.before {
+      operations.append(beforeSeparator)
+    }
+    if let afterSeparator = boundarySeparators.after {
+      operations.append(afterSeparator)
+    }
 
     return model.run(operations, origin: .command, caretAfter: nil) != nil
       ? .applied : .rejected(.noChange)
@@ -158,10 +179,10 @@ public enum EditorAlertOperations {
 
     var operations: [Operation] = [.removeParagraphs(ids: [headerParagraph.id])]
     let firstBody = paragraphs[info.startParagraph + 1]
-    if info.startParagraph == 0, headerParagraph.content.hasLeadingBOM {
-      var updatedBody = firstBody.content
-      updatedBody.hasLeadingBOM = true
-      operations.append(.setContent(id: firstBody.id, content: updatedBody))
+    if let bomOperation = EditorBlockBoundary.leadingBOMTransferOperation(
+      removing: info.startParagraph...info.startParagraph, in: paragraphs)
+    {
+      operations.append(bomOperation)
     }
 
     let caretAfter: ModelPosition?
@@ -231,6 +252,37 @@ public enum EditorAlertOperations {
     )
   }
 
+  private static func hasUnsupportedSelection(
+    _ targetRange: ClosedRange<Int>,
+    in model: EditorModel
+  ) -> Bool {
+    let document = model.document
+    let paragraphs = document.paragraphs
+    if touchesUnknownCallout(in: targetRange, in: document) {
+      return true
+    }
+    for index in targetRange {
+      let content = paragraphs[index].content
+      if content.isAutomaticFormattingDisabled {
+        return true
+      }
+      if model.alertContext(of: index) != nil {
+        return true
+      }
+      if let table = EditorBlockBoundary.tableRange(containing: index, in: paragraphs),
+        table.lowerBound < targetRange.lowerBound || table.upperBound > targetRange.upperBound
+      {
+        return true
+      }
+      if let fence = EditorBlockBoundary.fenceRange(containing: index, in: paragraphs),
+        fence.lowerBound < targetRange.lowerBound || fence.upperBound > targetRange.upperBound
+      {
+        return true
+      }
+    }
+    return false
+  }
+
   private static func touchesUnknownCallout(
     in range: ClosedRange<Int>,
     in document: NoteDocument
@@ -257,11 +309,8 @@ public enum EditorAlertOperations {
     var cursor = line.startIndex
     while cursor < line.endIndex {
       let character = line[cursor]
-      if character == " " || character == "\t" || character == ">" {
-        cursor = line.index(after: cursor)
-      } else {
-        break
-      }
+      guard character == " " || character == "\t" || character == ">" else { break }
+      cursor = line.index(after: cursor)
     }
     return String(line[cursor...])
   }

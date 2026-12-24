@@ -44,6 +44,9 @@ public enum EditorFootnoteOperations {
       startOffset = min(max(selection.start.offset, 0), startParagraph.length)
 
       if startIndex == endIndex {
+        guard !isUnsupportedInsertTarget(startParagraph, in: model.document) else {
+          return .rejected(.unsupportedContext)
+        }
         let endOffset = min(max(selection.end.offset, startOffset), startParagraph.length)
         operations.append(
           .replaceText(
@@ -55,35 +58,37 @@ public enum EditorFootnoteOperations {
         survivingLastID = paragraphs[paragraphs.count - 1].id
         removedRange = nil
       } else {
+        for index in startIndex...endIndex {
+          switch paragraphs[index].content.block.kind {
+          case .tableDelimiter, .alert, .fence:
+            return .rejected(.unsupportedContext)
+          default:
+            break
+          }
+        }
         let endParagraph = paragraphs[endIndex]
         let endOffset = min(max(selection.end.offset, 0), endParagraph.length)
-        if endOffset > 0 {
-          operations.append(
-            .replaceText(
-              id: endParagraph.id,
-              from: 0,
-              to: endOffset,
-              insert: [],
-              styles: nil))
-        }
+        let startPosition = ModelPosition(id: startParagraph.id, offset: startOffset)
+        let endPosition = ModelPosition(id: endParagraph.id, offset: endOffset)
+        operations.append(
+          contentsOf: Edits.deleteRange(
+            model.document, ModelSelection(anchor: startPosition, head: endPosition)))
         operations.append(
           .replaceText(
             id: startParagraph.id,
             from: startOffset,
-            to: startParagraph.length,
+            to: startOffset,
             insert: referenceUnits,
             styles: nil))
-        if endIndex - startIndex > 1 {
-          let middleIDs = paragraphs[(startIndex + 1)..<endIndex].map(\.id)
-          operations.append(.removeParagraphs(ids: middleIDs))
-        }
-        operations.append(.join(id: startParagraph.id, nextID: endParagraph.id, restoring: nil))
         survivingLastID =
           endIndex == paragraphs.count - 1 ? startParagraph.id : paragraphs[paragraphs.count - 1].id
         removedRange = (startIndex + 1)...endIndex
       }
     } else {
       startParagraph = paragraphs[model.caret.paragraph]
+      guard !isUnsupportedInsertTarget(startParagraph, in: model.document) else {
+        return .rejected(.unsupportedContext)
+      }
       startOffset = min(max(model.caret.offset, 0), startParagraph.length)
       operations.append(
         .replaceText(
@@ -117,9 +122,7 @@ public enum EditorFootnoteOperations {
         let isLastParagraphTargeted = survivingLastID == startParagraph.id
         let isLastParagraphCurrentlyBlank =
           !isLastParagraphTargeted
-          && paragraphs[lastIndex].content.block.kind == .paragraph
-          && paragraphs[lastIndex].content.block.quote == 0
-          && isBlank(paragraphs[lastIndex].content.text)
+          && EditorBlockBoundary.isWhitespaceOnlyTopLevelBlankLine(paragraphs[lastIndex].content)
         var itemsToInsert: [ParagraphItem] = []
         if !isLastParagraphCurrentlyBlank {
           itemsToInsert.append(
@@ -170,23 +173,41 @@ public enum EditorFootnoteOperations {
 
     var newHeaderContent = newContents[0]
     newHeaderContent.hasLeadingBOM = headerParagraph.content.hasLeadingBOM
-    newHeaderContent.originalLineEnding = headerParagraph.content.originalLineEnding
+    newHeaderContent.originalLineEnding =
+      newContents.count == 1
+      ? paragraphs[range.upperBound].content.originalLineEnding
+      : headerParagraph.content.originalLineEnding
 
     var operations: [Operation] = [
       .setContent(id: headerParagraph.id, content: newHeaderContent)
     ]
 
-    if range.count > 1 {
-      let oldContinuationIDs = paragraphs[(range.lowerBound + 1)...range.upperBound].map(\.id)
-      operations.append(.removeParagraphs(ids: oldContinuationIDs))
+    let commonCount = min(range.count, newContents.count)
+    for offset in 1..<commonCount {
+      let existingParagraph = paragraphs[range.lowerBound + offset]
+      var updatedContent = newContents[offset]
+      let isNewLastLine = offset == newContents.count - 1 && newContents.count < range.count
+      updatedContent.originalLineEnding =
+        isNewLastLine
+        ? paragraphs[range.upperBound].content.originalLineEnding
+        : existingParagraph.content.originalLineEnding
+      operations.append(.setContent(id: existingParagraph.id, content: updatedContent))
     }
 
-    if newContents.count > 1 {
-      let newContinuationItems = newContents.dropFirst().map { content in
+    if range.count > newContents.count {
+      let removedIDs = paragraphs[(range.lowerBound + newContents.count)...range.upperBound]
+        .map(\.id)
+      operations.append(.removeParagraphs(ids: removedIDs))
+    } else if newContents.count > range.count {
+      var newContinuationItems = newContents[commonCount...].map { content in
         ParagraphItem(id: model.document.allocateID(), content: content)
       }
+      if !newContinuationItems.isEmpty {
+        newContinuationItems[newContinuationItems.count - 1].content.originalLineEnding =
+          paragraphs[range.upperBound].content.originalLineEnding
+      }
       operations.append(
-        .insertParagraphs(afterID: headerParagraph.id, items: newContinuationItems))
+        .insertParagraphs(afterID: paragraphs[range.upperBound].id, items: newContinuationItems))
     }
 
     let caretAfter: ModelPosition?
@@ -270,6 +291,20 @@ public enum EditorFootnoteOperations {
 
   // MARK: - Private methods
 
+  private static func isUnsupportedInsertTarget(
+    _ paragraph: Paragraph,
+    in document: NoteDocument
+  ) -> Bool {
+    switch paragraph.content.block.kind {
+    case .tableDelimiter, .attachment, .rule, .alert:
+      return true
+    case .fence:
+      return StructureRules.needsFollowingParagraph(paragraph, in: document)
+    default:
+      return false
+    }
+  }
+
   private static func nextAvailableLabel(excluding usedIdentifiers: Set<String>) -> String {
     var candidate = 1
     while usedIdentifiers.contains(String(candidate)) {
@@ -308,17 +343,10 @@ public enum EditorFootnoteOperations {
   private static func leadingHeaderIndent(in line: String) -> String {
     var count = 0
     for character in line {
-      if character == " " && count < 3 {
-        count += 1
-      } else {
-        break
-      }
+      guard character == " " && count < 3 else { break }
+      count += 1
     }
     return String(repeating: " ", count: count)
-  }
-
-  private static func isBlank(_ units: [UInt16]) -> Bool {
-    units.allSatisfy { $0 == 0x20 || $0 == 0x09 }
   }
 
   private static func buildDeletionOperations(
@@ -326,37 +354,31 @@ public enum EditorFootnoteOperations {
     definitionRanges: [ClosedRange<Int>],
     in paragraphs: [Paragraph]
   ) -> [Operation] {
-    var indicesToRemove: Set<Int> = []
-    for range in definitionRanges {
-      for index in range {
-        indicesToRemove.insert(index)
+    var mergedRanges: [ClosedRange<Int>] = []
+    for range in definitionRanges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+      if let previous = mergedRanges.last {
+        let gapRange = (previous.upperBound + 1)..<range.lowerBound
+        let hasOnlyBlankGap = gapRange.allSatisfy {
+          EditorBlockBoundary.isWhitespaceOnlyTopLevelBlankLine(paragraphs[$0].content)
+        }
+        if hasOnlyBlankGap {
+          mergedRanges[mergedRanges.count - 1] = previous.lowerBound...range.upperBound
+          continue
+        }
       }
+      mergedRanges.append(range)
     }
 
-    for range in definitionRanges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
-      let precedingIndex = range.lowerBound - 1
-      guard precedingIndex >= 0, !indicesToRemove.contains(precedingIndex) else { continue }
-      let preceding = paragraphs[precedingIndex].content
-      guard preceding.block.kind == .paragraph, preceding.block.quote == 0,
-        isBlank(preceding.text)
-      else {
-        continue
+    var indicesToRemove: Set<Int> = []
+    for range in mergedRanges {
+      let cleaned = EditorBlockBoundary.removalRangeWithSeparatorCleanup(
+        for: range,
+        in: paragraphs
+      ) { index in
+        EditorBlockBoundary.isWhitespaceOnlyTopLevelBlankLine(paragraphs[index].content)
       }
-      var nextSurviving = range.upperBound + 1
-      while nextSurviving < paragraphs.count, indicesToRemove.contains(nextSurviving) {
-        nextSurviving += 1
-      }
-      let isAtEndOrFollowedByBlank: Bool
-      if nextSurviving >= paragraphs.count {
-        isAtEndOrFollowedByBlank = true
-      } else {
-        let nextContent = paragraphs[nextSurviving].content
-        isAtEndOrFollowedByBlank =
-          nextContent.block.kind == .paragraph && nextContent.block.quote == 0
-          && isBlank(nextContent.text)
-      }
-      if isAtEndOrFollowedByBlank {
-        indicesToRemove.insert(precedingIndex)
+      for index in cleaned {
+        indicesToRemove.insert(index)
       }
     }
 
@@ -367,6 +389,20 @@ public enum EditorFootnoteOperations {
     }
 
     let removedIDs = Set(indicesToRemove.map { paragraphs[$0].id })
+
+    if keepFirstAsEmpty {
+      var empty = LineContent()
+      empty.hasLeadingBOM = paragraphs[0].content.hasLeadingBOM
+      operations.append(.setContent(id: paragraphs[0].id, content: empty))
+    } else if indicesToRemove.contains(0),
+      let firstSurvivingIndex = (0..<paragraphs.count).first(where: {
+        !indicesToRemove.contains($0)
+      }),
+      let bomOperation = EditorBlockBoundary.leadingBOMTransferOperation(
+        removing: 0...(firstSurvivingIndex - 1), in: paragraphs)
+    {
+      operations.append(bomOperation)
+    }
 
     var groupedReferences: [Int: [Range<Int>]] = [:]
     for ref in references where !removedIDs.contains(ref.paragraphID) {
@@ -384,20 +420,6 @@ public enum EditorFootnoteOperations {
             insert: [],
             styles: nil))
       }
-    }
-
-    if keepFirstAsEmpty {
-      var empty = LineContent()
-      empty.hasLeadingBOM = paragraphs[0].content.hasLeadingBOM
-      operations.append(.setContent(id: paragraphs[0].id, content: empty))
-    } else if indicesToRemove.contains(0), paragraphs[0].content.hasLeadingBOM,
-      let firstSurvivingIndex = (0..<paragraphs.count).first(where: {
-        !indicesToRemove.contains($0)
-      })
-    {
-      var content = paragraphs[firstSurvivingIndex].content
-      content.hasLeadingBOM = true
-      operations.append(.setContent(id: paragraphs[firstSurvivingIndex].id, content: content))
     }
 
     if !indicesToRemove.isEmpty {

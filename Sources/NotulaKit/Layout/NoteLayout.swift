@@ -9,6 +9,7 @@ public final class NoteLayout {
     var theme: Int
     var marked: MarkedText?
     var table: TableGeometry?
+    var tableOverflowMode: TableOverflowMode
     var number: Int?
     var lastNumber: Int?
     var edges: BlockEdges
@@ -21,6 +22,8 @@ public final class NoteLayout {
     var isCollapsed: Bool
     var attachmentDescriptor: AttachmentDescriptor?
     var displayMathRole: ParagraphLayout.DisplayMathRole?
+    var isBlankLineCompact: Bool
+    var codeFencePresentation: ParagraphLayout.CodeFencePresentation
   }
 
   private struct Entry {
@@ -62,6 +65,27 @@ public final class NoteLayout {
     var isFenced: Bool
   }
 
+  private struct TableBounds {
+    var start: Int
+    var delimiter: Int
+    var end: Int
+  }
+
+  private struct TableControlGeometryCacheKey: Equatable {
+    var headerParagraphID: Int
+    var contentVersion: Int
+    var structureVersion: Int
+    var blockVersion: Int
+    var heightGeneration: Int
+    var width: CGFloat
+    var theme: Int
+    var tableOverflowMode: TableOverflowMode
+    var horizontalScrollOffset: CGFloat
+    var previewWidths: [CGFloat?]?
+    var headerMetricsGeneration: Int
+    var providerGeneration: Int
+  }
+
   public static let windowMargin: CGFloat = 600
   public static let liveLimit = 240
   public static let attachmentResizeHandleSize: CGFloat = 14
@@ -69,6 +93,10 @@ public final class NoteLayout {
   public static let headingFoldControlSize: CGFloat = 18
   public static let headingFoldControlGap: CGFloat = 2
   public static let headingFoldTrailingGap: CGFloat = 6
+  public static let tableControlHandleSize: CGFloat = 14
+  public static let tableControlAddButtonThickness: CGFloat = 16
+  public static let tableControlGap: CGFloat = 6
+  public static let tableColumnResizeHitWidth: CGFloat = 8
   private static let headingCollapsedPillWidth: CGFloat = 20
 
   public private(set) var width: CGFloat
@@ -94,6 +122,32 @@ public final class NoteLayout {
   public var codeHighlighter: (any CodeHighlighterProtocol)? {
     didSet { invalidateCodeHighlighting() }
   }
+  public var tableOverflowMode: TableOverflowMode = .wrap {
+    didSet {
+      guard tableOverflowMode != oldValue else { return }
+      if tableOverflowMode != .scroll {
+        tableHorizontalOffsets.removeAll()
+      }
+      tableMemo.removeAll()
+      tableControlGeometryCache.removeAll()
+      live.removeAll()
+      providerGeneration += 1
+      structureVersion = -1
+    }
+  }
+  public var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
+  public var hoveredHeadingParagraphID: Int?
+  public var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible {
+    didSet {
+      guard codeFenceDisplayMode != oldValue else { return }
+      live.removeAll()
+      resetInteractiveDisplayTracking()
+      providerGeneration += 1
+      appearanceGeneration += 1
+      structureVersion = -1
+    }
+  }
+  public private(set) var appearanceGeneration = 0
   public var padding: CGFloat {
     let gutter = min(theme.horizontalPadding, max(0, (width - 40) / 2))
     guard let limit = theme.maximumTextWidth else { return gutter }
@@ -115,12 +169,25 @@ public final class NoteLayout {
   private var codeLanguages: [String] = []
   private var codeBlockRegions: [CodeBlockRegion] = []
   private var codeBlockIndices: [Int?] = []
+  private var codeFenceBlockRanges: [Int: ClosedRange<Int>] = [:]
+  private var codeFenceRanges: [ClosedRange<Int>] = []
+  private var openingFencePositions: Set<Int> = []
+  private var lastActiveFocusRange: ClosedRange<Int>?
+  private var lastInteractiveStructureVersion = -1
+  private var lastInteractiveBlockVersion = -1
+  private var lastInteractiveContentVersion = -1
+  private var expandedInteractiveParagraphIDs: Set<Int> = []
   private var codeHighlightCache: [Int: CodeBlockCacheEntry] = [:]
   private var displayMathRoles: [ParagraphLayout.DisplayMathRole?] = []
   private var lastDisplayMathRoles: [Int: ParagraphLayout.DisplayMathRole] = [:]
   private var cellCache: [Int: (key: CellKey, widths: [CGFloat])] = [:]
   private var tableMemo: [Int: TableGeometry] = [:]
+  private var tableControlGeometryCache:
+    [Int: (key: TableControlGeometryCacheKey, geometry: EditorTableControlGeometry)] = [:]
+  private var tableHorizontalOffsets: [Int: CGFloat] = [:]
+  private var previewTableColumnWidths: [Int: [CGFloat?]] = [:]
   private var metricsGenerations: [Int: Int] = [:]
+  private var heightGeneration = 0
   private var providerGeneration = 0
   private var codeHighlightGeneration = 0
 
@@ -163,23 +230,30 @@ public final class NoteLayout {
   public func setWidth(_ value: CGFloat) {
     guard value != width else { return }
     width = value
+    tableMemo.removeAll()
+    tableControlGeometryCache.removeAll()
     structureVersion = -1
+    if let model {
+      pruneAndClampTableHorizontalOffsets(in: model)
+    }
   }
 
-  public func setTheme(_ value: NoteTheme) {
-    if value.identifier != theme.identifier || value.bodySize != theme.bodySize
-      || value.isDark != theme.isDark || value.lineHeightMultiplier != theme.lineHeightMultiplier
-      || value.fontFamily != theme.fontFamily
-      || value.monospaceFontFamily != theme.monospaceFontFamily
-    {
-      theme = value
-      fonts = FontSet(size: value.bodySize)
-      cellCache.removeAll()
-      tableMemo.removeAll()
-      codeHighlightCache.removeAll()
-      blockVersion = -1
-      structureVersion = -1
-    }
+  @discardableResult
+  public func setTheme(_ value: NoteTheme) -> Bool {
+    guard !value.matchesLayoutTheme(theme) else { return false }
+    theme = value
+    fonts = FontSet(size: value.bodySize)
+    cellCache.removeAll()
+    tableMemo.removeAll()
+    tableControlGeometryCache.removeAll()
+    codeHighlightCache.removeAll()
+    live.removeAll()
+    resetInteractiveDisplayTracking()
+    providerGeneration += 1
+    appearanceGeneration += 1
+    blockVersion = -1
+    structureVersion = -1
+    return true
   }
 
   // MARK: Synchronisation
@@ -198,9 +272,18 @@ public final class NoteLayout {
       source = document
       live.removeAll()
       cellCache.removeAll()
+      tableMemo.removeAll()
+      tableControlGeometryCache.removeAll()
+      tableHorizontalOffsets.removeAll()
+      previewTableColumnWidths.removeAll()
       codeHighlightCache.removeAll()
       codeBlockRegions.removeAll()
       codeBlockIndices.removeAll()
+      codeFenceBlockRanges.removeAll()
+      codeFenceRanges.removeAll()
+      openingFencePositions.removeAll()
+      hoveredHeadingParagraphID = nil
+      resetInteractiveDisplayTracking()
       metricsGenerations.removeAll()
       lastDisplayMathRoles.removeAll()
       structureVersion = -1
@@ -209,6 +292,7 @@ public final class NoteLayout {
     }
     var didRebuildBlockContext = false
     var didRebuildDisplayMath = false
+    var didChangeContent = false
     if document.blockVersion != blockVersion {
       rebuildBlockContext(document)
       blockVersion = document.blockVersion
@@ -217,6 +301,8 @@ public final class NoteLayout {
     }
     if document.contentVersion != contentVersion {
       tableMemo.removeAll(keepingCapacity: true)
+      tableControlGeometryCache.removeAll(keepingCapacity: true)
+      didChangeContent = true
       if !didRebuildDisplayMath {
         rebuildDisplayMathRoles(document)
         didRebuildDisplayMath = true
@@ -250,12 +336,19 @@ public final class NoteLayout {
         versions.append(paragraph.version)
       }
       index.rebuild(heights)
+      heightGeneration += 1
       let ids = Set(paragraphs.lazy.map(\.id))
       live = live.filter { ids.contains($0.key) }
       if !collapsedParagraphIDs.isEmpty {
         collapsedParagraphIDs = collapsedParagraphIDs.intersection(ids)
       }
+      prunePreviewTableColumnWidths(in: model)
+      if !tableControlGeometryCache.isEmpty {
+        tableControlGeometryCache = tableControlGeometryCache.filter { ids.contains($0.key) }
+      }
+      pruneAndClampTableHorizontalOffsets(in: model)
     } else {
+      var changedTableStarts: Set<Int> = []
       for position in 0..<paragraphs.count
       where paragraphs[position].version != versions[position]
         || (didRebuildBlockContext
@@ -264,7 +357,25 @@ public final class NoteLayout {
       {
         let paragraph = paragraphs[position]
         versions[position] = paragraph.version
-        index.set(position, height(of: paragraph))
+        setIndexHeight(position, height(of: paragraph))
+        if case .tableDelimiter = paragraph.content.block.kind,
+          let bounds = tableBounds(at: position, in: model)
+        {
+          changedTableStarts.insert(bounds.start)
+        }
+      }
+      for start in changedTableStarts {
+        guard let bounds = tableBounds(at: start, in: model) else { continue }
+        for tablePosition in bounds.start...bounds.end where tablePosition != bounds.delimiter {
+          let tableParagraph = paragraphs[tablePosition]
+          live.removeValue(forKey: tableParagraph.id)
+          metricsGenerations[tableParagraph.id, default: 0] += 1
+          setIndexHeight(tablePosition, height(of: tableParagraph))
+        }
+      }
+      if didRebuildBlockContext || didChangeContent || !changedTableStarts.isEmpty {
+        prunePreviewTableColumnWidths(in: model)
+        pruneAndClampTableHorizontalOffsets(in: model)
       }
     }
     if mathRenderer != nil {
@@ -300,11 +411,188 @@ public final class NoteLayout {
       }
     }
     lastMarkedRange = currentMarkedRange
+    _ = syncInteractiveDisplay(for: model)
   }
 
-  func estimatedHeight(_ content: LineContent, edges: BlockEdges = []) -> CGFloat {
+  @discardableResult
+  public func syncInteractiveDisplay(for model: EditorModel) -> Bool {
+    let paragraphs = model.document.paragraphs
+    guard count > 0, !paragraphs.isEmpty else {
+      lastActiveFocusRange = nil
+      expandedInteractiveParagraphIDs.removeAll()
+      return false
+    }
+    let usesFocusDependentBlankLines: Bool
+    if case .compactBetweenBlocks = theme.blankLineDisplayMode {
+      usesFocusDependentBlankLines = true
+    } else {
+      usesFocusDependentBlankLines = false
+    }
+    let usesFocusDependentCodeFences = codeFenceDisplayMode == .hideWhenInactive
+    guard usesFocusDependentBlankLines || usesFocusDependentCodeFences else {
+      lastActiveFocusRange = nil
+      if !expandedInteractiveParagraphIDs.isEmpty {
+        expandedInteractiveParagraphIDs.removeAll()
+      }
+      return false
+    }
+
+    let nextFocusRange = activeFocusParagraphRange(in: model)
+    let hasSameContext =
+      lastInteractiveStructureVersion == model.document.structureVersion
+      && lastInteractiveBlockVersion == model.document.blockVersion
+      && lastInteractiveContentVersion == model.document.contentVersion
+    let previousFocusRange = hasSameContext ? lastActiveFocusRange : nil
+    if hasSameContext, previousFocusRange == nextFocusRange {
+      return false
+    }
+
+    var candidatePositions: Set<Int> = []
+
+    func collectBlankLines(in range: ClosedRange<Int>) {
+      let lower = max(0, min(range.lowerBound, paragraphs.count - 1))
+      let upper = max(lower, min(range.upperBound, paragraphs.count - 1))
+      for pos in lower...upper {
+        let block = paragraphs[pos].content.block
+        if block.kind == .paragraph, block.quote == 0, !block.isListContinuation,
+          paragraphs[pos].content.isEmpty
+        {
+          candidatePositions.insert(pos)
+        }
+      }
+    }
+
+    func collectFenceEndpoints(for fenceRange: ClosedRange<Int>) {
+      if fenceRange.lowerBound < paragraphs.count,
+        paragraphs[fenceRange.lowerBound].content.block.kind.isFence
+      {
+        candidatePositions.insert(fenceRange.lowerBound)
+      }
+      if fenceRange.upperBound < paragraphs.count,
+        paragraphs[fenceRange.upperBound].content.block.kind.isFence
+      {
+        candidatePositions.insert(fenceRange.upperBound)
+      }
+    }
+
+    if let previousFocusRange, let nextFocusRange {
+      if usesFocusDependentBlankLines {
+        for diffRange in Self.symmetricDifferenceRanges(previousFocusRange, nextFocusRange) {
+          collectBlankLines(in: diffRange)
+        }
+      }
+      if usesFocusDependentCodeFences, !codeFenceRanges.isEmpty {
+        for index in codeFenceRangeIndices(overlapping: previousFocusRange) {
+          let fenceRange = codeFenceRanges[index]
+          if !fenceRange.overlaps(nextFocusRange) {
+            collectFenceEndpoints(for: fenceRange)
+          }
+        }
+        for index in codeFenceRangeIndices(overlapping: nextFocusRange) {
+          let fenceRange = codeFenceRanges[index]
+          if !fenceRange.overlaps(previousFocusRange) {
+            collectFenceEndpoints(for: fenceRange)
+          }
+        }
+      }
+    } else {
+      for id in expandedInteractiveParagraphIDs {
+        let position = model.document.indexOf(id)
+        if position >= 0, position < paragraphs.count {
+          candidatePositions.insert(position)
+        }
+      }
+      expandedInteractiveParagraphIDs.removeAll(keepingCapacity: true)
+      if let nextFocusRange {
+        if usesFocusDependentBlankLines {
+          collectBlankLines(in: nextFocusRange)
+        }
+        if usesFocusDependentCodeFences, !codeFenceRanges.isEmpty {
+          for index in codeFenceRangeIndices(overlapping: nextFocusRange) {
+            collectFenceEndpoints(for: codeFenceRanges[index])
+          }
+        }
+      }
+    }
+
+    lastActiveFocusRange = nextFocusRange
+    lastInteractiveStructureVersion = model.document.structureVersion
+    lastInteractiveBlockVersion = model.document.blockVersion
+    lastInteractiveContentVersion = model.document.contentVersion
+
+    guard !candidatePositions.isEmpty else { return false }
+
+    var didChange = false
+    for position in candidatePositions where position < count && position < paragraphs.count {
+      let paragraph = paragraphs[position]
+      let targetCompact = isBlankLineCompact(at: position, in: model)
+      let targetFence = codeFencePresentation(at: position, in: model)
+      let isExpandedBlank =
+        usesFocusDependentBlankLines && paragraph.content.block.kind == .paragraph
+        && paragraph.content.block.quote == 0 && !paragraph.content.block.isListContinuation
+        && paragraph.content.isEmpty && !targetCompact
+      let isExpandedFence =
+        usesFocusDependentCodeFences && paragraph.content.block.kind.isFence
+        && targetFence == .raw
+      if isExpandedBlank || isExpandedFence {
+        expandedInteractiveParagraphIDs.insert(paragraph.id)
+      } else {
+        expandedInteractiveParagraphIDs.remove(paragraph.id)
+      }
+
+      let isAffectedByMarked =
+        model.marked?.paragraph == position || model.isElidedByMarked(position)
+      if isAffectedByMarked {
+        let liveMatches =
+          live[paragraph.id].map {
+            $0.key.isBlankLineCompact == targetCompact
+              && $0.key.codeFencePresentation == targetFence
+          } ?? false
+        if !liveMatches {
+          live.removeValue(forKey: paragraph.id)
+          metricsGenerations[paragraph.id, default: 0] += 1
+          _ = layout(position)
+          didChange = true
+        }
+        continue
+      }
+
+      let stampMatches =
+        paragraph.heightStamp.isBlankLineCompact == targetCompact
+        && paragraph.heightStamp.codeFencePresentation == targetFence
+      let liveMatches =
+        live[paragraph.id].map {
+          $0.key.isBlankLineCompact == targetCompact
+            && $0.key.codeFencePresentation == targetFence
+        } ?? true
+      guard !stampMatches || !liveMatches else { continue }
+
+      live.removeValue(forKey: paragraph.id)
+      metricsGenerations[paragraph.id, default: 0] += 1
+      let updatedHeight = height(of: paragraph)
+      setIndexHeight(position, updatedHeight)
+      didChange = true
+    }
+
+    if didChange {
+      appearanceGeneration += 1
+    }
+    return didChange
+  }
+
+  func estimatedHeight(
+    _ content: LineContent,
+    edges: BlockEdges = [],
+    isBlankLineCompact: Bool = false,
+    codeFencePresentation: ParagraphLayout.CodeFencePresentation = .raw
+  ) -> CGFloat {
     let block = content.block
-    let spec = BlockMetricsSpec(block: block, theme: theme, edges: edges)
+    let spec = BlockMetricsSpec(
+      block: block, theme: theme, edges: edges,
+      isEmptyLine: content.isEmpty,
+      isBlankLineCompact: isBlankLineCompact,
+      isCodeFenceHidden: block.kind.isFence && codeFencePresentation == .hidden,
+      isCodeFenceLanguageLabel: block.kind.isFence && codeFencePresentation == .languageLabel)
     let rawSpacing = spec.spacingBefore + spec.spacingAfter
     let spacing = rawSpacing.isFinite && rawSpacing >= 0 ? rawSpacing : 0
     let rawAvailable = width - padding * 2 - spec.estimatedInset
@@ -326,7 +614,7 @@ public final class NoteLayout {
     let requestedFamily = spec.isMono ? theme.monospaceFontFamily : theme.fontFamily
     let metrics = fonts.lineMetrics(
       family: requestedFamily, size: size, bold: spec.isBold, mono: spec.isMono,
-      gap: spec.lineGapFactor)
+      gap: spec.lineGapFactor, weight: spec.fontWeight)
     let text = content.text
     if text.isEmpty {
       let latinHeight = metrics.latin.isFinite && metrics.latin > 0 ? metrics.latin : size
@@ -393,14 +681,18 @@ public final class NoteLayout {
     } else {
       attachmentDescriptor = nil
     }
+    let isBlankLineCompact = isBlankLineCompact(at: position, in: model)
+    let codeFencePresentation = codeFencePresentation(at: position, in: model)
     let key = Key(
       version: paragraph.version, width: width, theme: theme.identifier, marked: marked,
-      table: table, number: number, lastNumber: lastNumber, edges: edges, listParent: listParent,
+      table: table, tableOverflowMode: tableOverflowMode, number: number, lastNumber: lastNumber,
+      edges: edges, listParent: listParent,
       alert: alert,
       codeLanguage: codeLanguage, codeHighlightGeneration: lineHighlightGeneration,
       codeHighlightSpans: lineHighlightSpans,
       metricsGeneration: generation, isCollapsed: isCollapsed,
-      attachmentDescriptor: attachmentDescriptor, displayMathRole: displayMathRole)
+      attachmentDescriptor: attachmentDescriptor, displayMathRole: displayMathRole,
+      isBlankLineCompact: isBlankLineCompact, codeFencePresentation: codeFencePresentation)
     if let entry = live[paragraph.id], entry.key == key {
       lastReused += 1
       return entry.layout
@@ -417,7 +709,10 @@ public final class NoteLayout {
       codeLanguage: codeLanguage, codeHighlighter: codeHighlighter,
       codeHighlightSpans: isCodeLine ? lineHighlightSpans : nil, isCollapsed: isCollapsed,
       attachmentDescriptor: attachmentDescriptor, attachmentProvider: attachmentProvider,
-      displayMathRole: displayMathRole, mathRenderer: mathRenderer)
+      displayMathRole: displayMathRole, mathRenderer: mathRenderer,
+      isHorizontalScrollEnabled: tableOverflowMode == .scroll,
+      isBlankLineCompact: isBlankLineCompact,
+      codeFencePresentation: codeFencePresentation)
     lastRebuilt += 1
     live[paragraph.id] = Entry(key: key, layout: built)
     if marked == nil && !isCollapsed {
@@ -425,9 +720,10 @@ public final class NoteLayout {
       paragraph.heightStamp = HeightStamp(
         version: paragraph.version, width: width, theme: theme.identifier, isMeasured: true,
         metricsGeneration: generation, providerGeneration: providerGeneration,
-        codeHighlightGeneration: lineHighlightGeneration, edges: edges)
+        codeHighlightGeneration: lineHighlightGeneration, edges: edges,
+        isBlankLineCompact: isBlankLineCompact, codeFencePresentation: codeFencePresentation)
     }
-    index.set(position, built.height)
+    setIndexHeight(position, built.height)
     return built
   }
 
@@ -495,6 +791,9 @@ public final class NoteLayout {
     }
     let window = first..<max(first, end)
     var seen = Set<Int>()
+    var validPositions: [Int] = []
+    validPositions.reserveCapacity(ids.count)
+    var hasTableParagraph = false
     for id in ids where seen.insert(id).inserted {
       live.removeValue(forKey: id)
       cellCache.removeValue(forKey: id)
@@ -503,16 +802,27 @@ public final class NoteLayout {
       guard position >= 0, position < count else { continue }
       let paragraph = model.document.paragraphs[position]
       if paragraph.content.block.kind.isTable {
-        tableMemo.removeAll(keepingCapacity: true)
+        hasTableParagraph = true
       }
       if paragraph.content.block.kind == .code, let blockID = codeBlockID(at: position) {
         codeHighlightCache.removeValue(forKey: blockID)
       }
+      validPositions.append(position)
+    }
+    if hasTableParagraph {
+      tableMemo.removeAll(keepingCapacity: true)
+      tableControlGeometryCache.removeAll(keepingCapacity: true)
+    }
+    for position in validPositions {
+      let paragraph = model.document.paragraphs[position]
       if window.contains(position) || pinned.contains(position) {
         _ = layout(position)
       } else {
-        index.set(position, height(of: paragraph))
+        setIndexHeight(position, height(of: paragraph))
       }
+    }
+    if hasTableParagraph {
+      pruneAndClampTableHorizontalOffsets(in: model)
     }
     return top(of: anchor) + offset - rect.minY
   }
@@ -555,9 +865,10 @@ public final class NoteLayout {
       if !collapsed, window.contains(position) || pinned.contains(position) {
         _ = layout(position)
       } else {
-        index.set(position, height(of: paragraph))
+        setIndexHeight(position, height(of: paragraph))
       }
     }
+    tableControlGeometryCache.removeAll(keepingCapacity: true)
     return top(of: anchor) + offset - rect.minY
   }
 
@@ -583,9 +894,24 @@ public final class NoteLayout {
   }
 
   public func isHeadingCollapsed(at index: Int, in document: NoteDocument) -> Bool {
-    let bodyIDs = headingBodyParagraphIDs(forHeadingAt: index, in: document)
-    guard !bodyIDs.isEmpty else { return false }
-    return bodyIDs.allSatisfy { collapsedParagraphIDs.contains($0) }
+    guard !collapsedParagraphIDs.isEmpty else { return false }
+    let paragraphs = document.paragraphs
+    guard index >= 0, index < paragraphs.count,
+      case .heading(let level) = paragraphs[index].content.block.kind
+    else { return false }
+    var cursor = index + 1
+    var hasBody = false
+    while cursor < paragraphs.count {
+      if case .heading(let nextLevel) = paragraphs[cursor].content.block.kind,
+        nextLevel <= level
+      {
+        break
+      }
+      hasBody = true
+      guard collapsedParagraphIDs.contains(paragraphs[cursor].id) else { return false }
+      cursor += 1
+    }
+    return hasBody
   }
 
   public func calloutBodyParagraphIDs(forHeaderAt index: Int, in document: NoteDocument) -> [Int] {
@@ -677,20 +1003,393 @@ public final class NoteLayout {
     return first...max(first, last)
   }
 
+  public func tableHorizontalOffset(forHeaderParagraphID id: Int) -> CGFloat {
+    guard tableOverflowMode == .scroll else { return 0 }
+    let raw = tableHorizontalOffsets[id] ?? 0
+    guard raw > 0 else { return 0 }
+    guard let model else { return raw }
+    let position = model.document.indexOf(id)
+    guard position >= 0, position < model.document.count else { return 0 }
+    return min(raw, maxTableHorizontalOffset(forTableAt: position))
+  }
+
+  public func maxTableHorizontalOffset(forTableAt paragraphIndex: Int) -> CGFloat {
+    guard tableOverflowMode == .scroll, let model,
+      let bounds = tableBounds(at: paragraphIndex, in: model)
+    else { return 0 }
+    let geometry = tableGeometry(at: bounds.start, model)
+    let quoteInset = CGFloat(model.document.paragraphs[bounds.start].content.block.quote) * 14
+    let availableWidth = max(0, width - padding * 2 - quoteInset)
+    return max(0, geometry.totalWidth - availableWidth)
+  }
+
+  @discardableResult
+  public func setTableHorizontalOffset(_ offset: CGFloat, forTableAt paragraphIndex: Int) -> CGFloat
+  {
+    guard let model, let bounds = tableBounds(at: paragraphIndex, in: model) else { return 0 }
+    let headerID = model.document.paragraphs[bounds.start].id
+    let maxOffset = maxTableHorizontalOffset(forTableAt: bounds.start)
+    let clamped = (offset.isFinite && maxOffset > 0) ? min(max(0, offset), maxOffset) : CGFloat(0)
+    if clamped > 0 {
+      tableHorizontalOffsets[headerID] = clamped
+    } else {
+      tableHorizontalOffsets.removeValue(forKey: headerID)
+    }
+    tableControlGeometryCache.removeValue(forKey: headerID)
+    return clamped
+  }
+
+  public func setPreviewTableColumnWidths(
+    _ widths: [CGFloat?]?,
+    forHeaderParagraphID id: Int,
+    visibleRect: CGRect? = nil
+  ) {
+    if let widths {
+      let minWidth = CGFloat(BlockStyle.minimumTableColumnWidth)
+      let maxWidth = CGFloat(BlockStyle.maximumTableColumnWidth)
+      let normalized = widths.map { value -> CGFloat? in
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return max(minWidth, min(value, maxWidth))
+      }
+      previewTableColumnWidths[id] = normalized
+    } else {
+      previewTableColumnWidths.removeValue(forKey: id)
+    }
+    tableMemo.removeValue(forKey: id)
+    tableControlGeometryCache.removeValue(forKey: id)
+    guard let model else { return }
+    let headerPosition = model.document.indexOf(id)
+    guard headerPosition >= 0, let bounds = tableBounds(at: headerPosition, in: model) else {
+      return
+    }
+    let paragraphs = model.document.paragraphs
+    let visiblePositions = visibleRect.map { visibleRange($0) }
+    var positionsToRelayout: [Int] = []
+    for position in bounds.start...bounds.end where position < count {
+      let paragraph = paragraphs[position]
+      let wasLive = live.removeValue(forKey: paragraph.id) != nil
+      metricsGenerations[paragraph.id, default: 0] += 1
+      if !isCollapsedPosition(position),
+        position == bounds.start || (visiblePositions?.contains(position) ?? wasLive)
+      {
+        positionsToRelayout.append(position)
+      } else {
+        setIndexHeight(position, height(of: paragraph))
+      }
+    }
+    for position in positionsToRelayout {
+      _ = layout(position)
+    }
+    if let currentOffset = tableHorizontalOffsets[id] {
+      let maxOffset = maxTableHorizontalOffset(forTableAt: bounds.start)
+      if maxOffset <= 0 {
+        tableHorizontalOffsets.removeValue(forKey: id)
+      } else if currentOffset > maxOffset {
+        tableHorizontalOffsets[id] = maxOffset
+      }
+    }
+  }
+
+  public func hasPreviewTableColumnWidths(forHeaderParagraphID id: Int) -> Bool {
+    previewTableColumnWidths[id] != nil
+  }
+
+  public func tableColumnWidths(forTableAt paragraphIndex: Int) -> [CGFloat]? {
+    guard let model, count > 0, let bounds = tableBounds(at: paragraphIndex, in: model) else {
+      return nil
+    }
+    return tableGeometry(at: bounds.start, model).columnWidths
+  }
+
+  public func tableControlGeometry(forTableAt paragraphIndex: Int) -> EditorTableControlGeometry? {
+    guard let model, count > 0, let bounds = tableBounds(at: paragraphIndex, in: model),
+      !isCollapsedPosition(bounds.start)
+    else { return nil }
+    let paragraphs = model.document.paragraphs
+    let headerParagraph = paragraphs[bounds.start]
+    let scrollOffset = tableHorizontalOffset(forHeaderParagraphID: headerParagraph.id)
+    let cacheKey = TableControlGeometryCacheKey(
+      headerParagraphID: headerParagraph.id,
+      contentVersion: contentVersion,
+      structureVersion: structureVersion,
+      blockVersion: blockVersion,
+      heightGeneration: heightGeneration,
+      width: width,
+      theme: theme.identifier,
+      tableOverflowMode: tableOverflowMode,
+      horizontalScrollOffset: scrollOffset,
+      previewWidths: previewTableColumnWidths[headerParagraph.id],
+      headerMetricsGeneration: metricsGenerations[headerParagraph.id] ?? 0,
+      providerGeneration: providerGeneration)
+    if let cached = tableControlGeometryCache[headerParagraph.id], cached.key == cacheKey {
+      return cached.geometry
+    }
+    let headerLayout = layout(bounds.start)
+    guard let table = headerLayout.table, !table.columnWidths.isEmpty else { return nil }
+    let columnCount = max(1, TableCellLayout.cellRanges(headerParagraph.content.text).count)
+    let rowCount = bounds.end - bounds.start
+    guard rowCount >= 1 else { return nil }
+    let quoteInset = CGFloat(headerParagraph.content.block.quote) * 14
+    let tableMinX = padding + quoteInset
+    let availableTableWidth = max(0, width - padding * 2 - quoteInset)
+    let contentWidth = table.totalWidth
+    let maxScrollOffset = maxTableHorizontalOffset(forTableAt: bounds.start)
+    let visibleTableWidth =
+      tableOverflowMode == .scroll ? min(contentWidth, availableTableWidth) : contentWidth
+    let tableMinY = top(of: bounds.start)
+    let lastRowHeight = bounds.end < index.heights.count ? index.heights[bounds.end] : 0
+    let tableMaxY = top(of: bounds.end) + lastRowHeight
+    let tableFrame = CGRect(
+      x: tableMinX, y: tableMinY, width: visibleTableWidth, height: max(0, tableMaxY - tableMinY))
+    let addRowButtonRect = CGRect(
+      x: tableFrame.minX,
+      y: tableFrame.maxY + Self.tableControlGap,
+      width: tableFrame.width,
+      height: Self.tableControlAddButtonThickness)
+    let addColumnButtonRect = CGRect(
+      x: tableFrame.maxX + Self.tableControlGap,
+      y: tableFrame.minY,
+      width: Self.tableControlAddButtonThickness,
+      height: tableFrame.height)
+
+    let handleSize = Self.tableControlHandleSize
+    let rowHandleX = max(0, tableFrame.minX - handleSize - Self.tableControlGap)
+    var rowHandleRects: [CGRect] = []
+    rowHandleRects.reserveCapacity(rowCount)
+    var cellRects: [[CGRect]] = []
+    cellRects.reserveCapacity(rowCount)
+    let columnStarts = table.columnStarts
+    let isStacked = headerLayout.isStackedTable || columnStarts.count < columnCount
+    let isHorizontallyScrollable = maxScrollOffset > 0
+
+    for rowIndex in 0..<rowCount {
+      let rowParagraphIndex = rowIndex == 0 ? bounds.start : bounds.start + 1 + rowIndex
+      let rowTop = top(of: rowParagraphIndex)
+      let rowHeight =
+        rowParagraphIndex < index.heights.count ? index.heights[rowParagraphIndex] : 0
+      let rowHandleHeight = min(handleSize, max(8, rowHeight - 2))
+      let rowHandleY = rowTop + round((rowHeight - rowHandleHeight) / 2)
+      rowHandleRects.append(
+        CGRect(x: rowHandleX, y: rowHandleY, width: handleSize, height: rowHandleHeight))
+
+      var rowCells: [CGRect] = []
+      rowCells.reserveCapacity(columnCount)
+      if isStacked {
+        let rowParagraphID = paragraphs[rowParagraphIndex].id
+        if let rowLayout = live[rowParagraphID]?.layout {
+          for col in 0..<columnCount {
+            let cellLines = rowLayout.lines.filter { $0.cellIndex == col }
+            if let first = cellLines.first, let last = cellLines.last {
+              rowCells.append(
+                CGRect(
+                  x: tableFrame.minX,
+                  y: rowTop + first.top,
+                  width: tableFrame.width,
+                  height: max(0, last.top + last.height - first.top)))
+            } else {
+              rowCells.append(
+                CGRect(x: tableFrame.minX, y: rowTop, width: tableFrame.width, height: 0))
+            }
+          }
+        } else {
+          for _ in 0..<columnCount {
+            rowCells.append(
+              CGRect(x: tableFrame.minX, y: rowTop, width: tableFrame.width, height: rowHeight))
+          }
+        }
+      } else {
+        for col in 0..<columnCount {
+          let colLeft = columnStarts[col]
+          let colRight =
+            col + 1 < columnStarts.count ? columnStarts[col + 1] : table.totalWidth
+          let viewLeft = tableMinX + colLeft - scrollOffset
+          let viewRight = tableMinX + colRight - scrollOffset
+          if isHorizontallyScrollable {
+            let clippedLeft = max(tableFrame.minX, viewLeft)
+            let clippedRight = min(tableFrame.maxX, viewRight)
+            if clippedRight > clippedLeft {
+              rowCells.append(
+                CGRect(
+                  x: clippedLeft, y: rowTop, width: clippedRight - clippedLeft, height: rowHeight))
+            } else {
+              let edgeX = viewRight <= tableFrame.minX ? tableFrame.minX : tableFrame.maxX
+              rowCells.append(CGRect(x: edgeX, y: rowTop, width: 0, height: rowHeight))
+            }
+          } else {
+            rowCells.append(
+              CGRect(x: viewLeft, y: rowTop, width: max(0, viewRight - viewLeft), height: rowHeight)
+            )
+          }
+        }
+      }
+      cellRects.append(rowCells)
+    }
+
+    var columnHandleRects: [CGRect] = []
+    columnHandleRects.reserveCapacity(columnCount)
+    var columnBoundaryRects: [CGRect] = []
+    columnBoundaryRects.reserveCapacity(columnCount)
+    let columnHandleY = tableFrame.minY - handleSize - Self.tableControlGap
+    let halfHit = Self.tableColumnResizeHitWidth / 2
+    for col in 0..<columnCount {
+      if isStacked {
+        columnHandleRects.append(
+          CGRect(x: tableFrame.minX, y: columnHandleY, width: 0, height: handleSize))
+        columnBoundaryRects.append(
+          CGRect(x: tableFrame.maxX, y: tableFrame.minY, width: 0, height: tableFrame.height))
+        continue
+      }
+      let colLeft = columnStarts[col]
+      let colRight = col + 1 < columnStarts.count ? columnStarts[col + 1] : table.totalWidth
+      let viewLeft = tableMinX + colLeft - scrollOffset
+      let viewRight = tableMinX + colRight - scrollOffset
+      let visLeft = isHorizontallyScrollable ? max(tableFrame.minX, viewLeft) : viewLeft
+      let visRight = isHorizontallyScrollable ? min(tableFrame.maxX, viewRight) : viewRight
+      let visWidth = max(0, visRight - visLeft)
+      if visWidth > 0 {
+        let handleWidth = min(visWidth, max(handleSize, min(24, visWidth - 4)))
+        let handleX = visLeft + (visWidth - handleWidth) / 2
+        columnHandleRects.append(
+          CGRect(x: handleX, y: columnHandleY, width: handleWidth, height: handleSize))
+      } else {
+        let edgeX = viewRight <= tableFrame.minX ? tableFrame.minX : tableFrame.maxX
+        columnHandleRects.append(CGRect(x: edgeX, y: columnHandleY, width: 0, height: handleSize))
+      }
+
+      if isHorizontallyScrollable && (viewRight < tableFrame.minX || viewRight > tableFrame.maxX) {
+        let edgeX = viewRight < tableFrame.minX ? tableFrame.minX : tableFrame.maxX
+        columnBoundaryRects.append(
+          CGRect(x: edgeX, y: tableFrame.minY, width: 0, height: tableFrame.height))
+      } else {
+        columnBoundaryRects.append(
+          CGRect(
+            x: viewRight - halfHit,
+            y: tableFrame.minY,
+            width: Self.tableColumnResizeHitWidth,
+            height: tableFrame.height))
+      }
+    }
+
+    let geometry = EditorTableControlGeometry(
+      tableStartParagraph: bounds.start,
+      tableEndParagraph: bounds.end,
+      headerParagraphID: headerParagraph.id,
+      rowCount: rowCount,
+      columnCount: columnCount,
+      tableFrame: tableFrame,
+      contentWidth: contentWidth,
+      horizontalScrollOffset: scrollOffset,
+      maxHorizontalScrollOffset: maxScrollOffset,
+      addRowButtonRect: addRowButtonRect,
+      addColumnButtonRect: addColumnButtonRect,
+      rowHandleRects: rowHandleRects,
+      columnHandleRects: columnHandleRects,
+      columnBoundaryRects: columnBoundaryRects,
+      cellRects: cellRects)
+    let resolvedCacheKey = TableControlGeometryCacheKey(
+      headerParagraphID: headerParagraph.id,
+      contentVersion: contentVersion,
+      structureVersion: structureVersion,
+      blockVersion: blockVersion,
+      heightGeneration: heightGeneration,
+      width: width,
+      theme: theme.identifier,
+      tableOverflowMode: tableOverflowMode,
+      horizontalScrollOffset: scrollOffset,
+      previewWidths: previewTableColumnWidths[headerParagraph.id],
+      headerMetricsGeneration: metricsGenerations[headerParagraph.id] ?? 0,
+      providerGeneration: providerGeneration)
+    tableControlGeometryCache[headerParagraph.id] = (key: resolvedCacheKey, geometry: geometry)
+    return geometry
+  }
+
+  public func tableControlHit(at point: CGPoint) -> EditorTableControlHit? {
+    guard let model, count > 0 else { return nil }
+    let margin =
+      max(Self.tableControlHandleSize, Self.tableControlAddButtonThickness) + Self.tableControlGap
+      + 4
+    let candidates = [
+      paragraphIndex(atY: point.y),
+      paragraphIndex(atY: point.y - margin),
+      paragraphIndex(atY: point.y + margin),
+    ]
+    var checkedStarts: Set<Int> = []
+    checkedStarts.reserveCapacity(3)
+    for candidate in candidates {
+      guard let bounds = tableBounds(at: candidate, in: model),
+        checkedStarts.insert(bounds.start).inserted,
+        let geometry = tableControlGeometry(forTableAt: bounds.start)
+      else { continue }
+      if let col = geometry.columnBoundaryRects.firstIndex(where: {
+        $0.width > 0 && $0.contains(point)
+      }) {
+        return .columnResizeBoundary(
+          tableStartParagraph: geometry.tableStartParagraph, columnIndex: col)
+      }
+      if geometry.addRowButtonRect.contains(point) {
+        return .addRow(tableStartParagraph: geometry.tableStartParagraph)
+      }
+      if geometry.addColumnButtonRect.contains(point) {
+        return .addColumn(tableStartParagraph: geometry.tableStartParagraph)
+      }
+      if let row = geometry.rowHandleRects.firstIndex(where: { $0.contains(point) }) {
+        return .rowHandle(tableStartParagraph: geometry.tableStartParagraph, rowIndex: row)
+      }
+      if let col = geometry.columnHandleRects.firstIndex(where: {
+        $0.width > 0 && $0.contains(point)
+      }) {
+        return .columnHandle(tableStartParagraph: geometry.tableStartParagraph, columnIndex: col)
+      }
+    }
+    return nil
+  }
+
+  public func tableCellCoordinate(at point: CGPoint) -> EditorTableCellCoordinate? {
+    guard let model, count > 0 else { return nil }
+    let candidate = paragraphIndex(atY: point.y)
+    guard let bounds = tableBounds(at: candidate, in: model),
+      let geometry = tableControlGeometry(forTableAt: bounds.start),
+      geometry.tableFrame.contains(point)
+    else { return nil }
+    for (rowIndex, rowCells) in geometry.cellRects.enumerated() {
+      if let columnIndex = rowCells.firstIndex(where: {
+        $0.width > 0 && $0.height > 0 && $0.contains(point)
+      }) {
+        return EditorTableCellCoordinate(
+          tableStartParagraph: geometry.tableStartParagraph,
+          tableEndParagraph: geometry.tableEndParagraph,
+          rowIndex: rowIndex,
+          columnIndex: columnIndex,
+          rowCount: geometry.rowCount,
+          columnCount: geometry.columnCount,
+          isHeader: rowIndex == 0)
+      }
+    }
+    return nil
+  }
+
   public func position(at point: CGPoint) -> TextPosition { hit(at: point).position }
 
   public func hit(at point: CGPoint) -> (position: TextPosition, upstream: Bool) {
     let position = paragraphIndex(atY: point.y)
     let paragraphLayout = layout(position)
-    let local = CGPoint(x: point.x - padding, y: point.y - top(of: position))
+    let scrollX = effectiveTableHorizontalOffset(forParagraphAt: position)
+    let effectivePointX: CGFloat
+    if let span = visibleTableHorizontalSpan(forParagraphAt: position) {
+      effectivePointX = min(max(point.x, span.minX), span.maxX)
+    } else {
+      effectivePointX = point.x
+    }
+    let local = CGPoint(x: effectivePointX - padding + scrollX, y: point.y - top(of: position))
     let result = paragraphLayout.hit(at: local)
     return (TextPosition(paragraph: position, offset: result.offset), result.upstream)
   }
 
   public func caretRect(_ position: TextPosition, upstream: Bool = false) -> CGRect {
     let clamped = min(max(position.paragraph, 0), max(0, count - 1))
+    let scrollX = effectiveTableHorizontalOffset(forParagraphAt: clamped)
     let rect = layout(clamped).caretRect(at: position.offset, upstream: upstream)
-    return rect.offsetBy(dx: padding, dy: top(of: clamped))
+    return rect.offsetBy(dx: padding - scrollX, dy: top(of: clamped))
   }
 
   public func selectionRects(
@@ -722,19 +1421,27 @@ public final class NoteLayout {
     for position in lower...upper where !isCollapsedPosition(position) {
       let paragraphLayout = layout(position)
       let y = top(of: position)
+      let scrollX = effectiveTableHorizontalOffset(forParagraphAt: position)
+      let horizontalSpan = visibleTableHorizontalSpan(forParagraphAt: position)
       let displayedLength = model.displayedLength(position)
       let rawFrom = position == normalizedStart.paragraph ? normalizedStart.offset : 0
       let rawTo = position == normalizedEnd.paragraph ? normalizedEnd.offset : displayedLength
       let from = min(max(0, rawFrom), displayedLength)
       let to = min(max(from, rawTo), displayedLength)
       for rect in paragraphLayout.rects(for: from..<to) {
-        rects.append(rect.offsetBy(dx: padding, dy: y))
+        let shifted = rect.offsetBy(dx: padding - scrollX, dy: y)
+        if let clipped = clipHorizontal(shifted, to: horizontalSpan) {
+          rects.append(clipped)
+        }
       }
       if position < clampedEndParagraph {
         let caret = paragraphLayout.caretRect(at: to)
-        rects.append(
-          CGRect(
-            x: caret.minX + padding, y: caret.minY + y - 1, width: 6, height: caret.height + 2))
+        let trailing = CGRect(
+          x: caret.minX + padding - scrollX, y: caret.minY + y - 1, width: 6,
+          height: caret.height + 2)
+        if let clipped = clipHorizontal(trailing, to: horizontalSpan) {
+          rects.append(clipped)
+        }
       }
     }
     return rects
@@ -745,7 +1452,8 @@ public final class NoteLayout {
   ) -> (position: TextPosition, upstream: Bool) {
     let current = position.paragraph
     let paragraphLayout = layout(current)
-    let localX = goalX - padding
+    let currentScrollX = effectiveTableHorizontalOffset(forParagraphAt: current)
+    let localX = goalX - padding + currentScrollX
     if let found = paragraphLayout.verticalNeighbor(
       of: position.offset, upstream: upstream, up: up, goalX: localX)
     {
@@ -769,7 +1477,8 @@ public final class NoteLayout {
         TextPosition(paragraph: current, offset: up ? 0 : paragraphLayout.length), false
       )
     }
-    let found = layout(target).edgeLine(top: !up, goalX: localX)
+    let targetScrollX = effectiveTableHorizontalOffset(forParagraphAt: target)
+    let found = layout(target).edgeLine(top: !up, goalX: goalX - padding + targetScrollX)
     return (TextPosition(paragraph: target, offset: found.offset), found.upstream)
   }
 
@@ -789,9 +1498,10 @@ public final class NoteLayout {
     guard count > 0 else { return }
     for position in visibleRange(rect) where !isCollapsedPosition(position) {
       let paragraphLayout = layout(position)
+      let scrollX = effectiveTableHorizontalOffset(forParagraphAt: position)
       paragraphLayout.draw(
         in: context, origin: CGPoint(x: padding, y: top(of: position)),
-        fullWidth: width - padding * 2)
+        fullWidth: width - padding * 2, horizontalScrollOffset: scrollX)
       drawHeadingFoldDecorations(forParagraph: position, in: context)
     }
   }
@@ -799,31 +1509,26 @@ public final class NoteLayout {
   public func headingFoldRect(forParagraph index: Int) -> CGRect? {
     guard let model, index >= 0, index < count, index < model.document.count,
       !isCollapsedPosition(index),
-      !headingBodyParagraphIDs(forHeadingAt: index, in: model.document).isEmpty
+      hasHeadingBody(at: index, in: model.document)
     else { return nil }
-    let paragraphLayout = layout(index)
-    guard let firstLine = paragraphLayout.lines.first else { return nil }
-    let controlSize = Self.headingFoldControlSize
-    let x: CGFloat
-    if padding >= controlSize + Self.headingFoldControlGap {
-      x = padding - controlSize - Self.headingFoldControlGap
-    } else {
-      let lineWidth =
-        firstLine.line.map { CGFloat(CTLineGetTypographicBounds($0, nil, nil, nil)) } ?? 0
-      let textEndX = padding + paragraphLayout.inset + firstLine.x + lineWidth
-      let maxX = max(0, width - controlSize)
-      x = min(textEndX + Self.headingFoldTrailingGap, maxX)
+    let isCollapsed = isHeadingCollapsed(at: index, in: model.document)
+    switch headingFoldControlVisibility {
+    case .always:
+      break
+    case .onHoverOrCollapsed:
+      guard isCollapsed || hoveredHeadingParagraphID == model.document.paragraphs[index].id else {
+        return nil
+      }
+    case .hidden:
+      return nil
     }
-    let lineTop = top(of: index) + firstLine.top
-    let y = lineTop + round((firstLine.height - controlSize) / 2)
-    return CGRect(x: x, y: y, width: controlSize, height: controlSize)
+    return rawHeadingFoldRect(forParagraph: index)
   }
 
   public func headingCollapsedIndicatorRect(forParagraph index: Int) -> CGRect? {
     guard let model, index >= 0, index < count, index < model.document.count,
       !isCollapsedPosition(index),
-      isHeadingCollapsed(at: index, in: model.document),
-      let foldRect = headingFoldRect(forParagraph: index)
+      isHeadingCollapsed(at: index, in: model.document)
     else { return nil }
     let paragraphLayout = layout(index)
     guard let lastLine = paragraphLayout.lines.last else { return nil }
@@ -833,7 +1538,9 @@ public final class NoteLayout {
     let pillWidth = Self.headingCollapsedPillWidth
     let pillHeight = min(16, max(12, round(lastLine.height * 0.65)))
     let rawX: CGFloat
-    if paragraphLayout.lines.count == 1, foldRect.minX >= textEndX {
+    if let foldRect = headingFoldRect(forParagraph: index),
+      paragraphLayout.lines.count == 1, foldRect.minX >= textEndX
+    {
       rawX = foldRect.maxX + 4
     } else {
       rawX = textEndX + Self.headingFoldTrailingGap
@@ -852,18 +1559,36 @@ public final class NoteLayout {
       paragraphIndex(atY: point.y - half),
       paragraphIndex(atY: point.y + half),
     ]
-    var checked: [Int] = []
+    var checked: Set<Int> = []
     checked.reserveCapacity(3)
     for position in candidates {
-      guard position >= 0, position < model.document.count, !checked.contains(position) else {
+      guard position >= 0, position < model.document.count, checked.insert(position).inserted else {
         continue
       }
-      checked.append(position)
       if let rect = headingFoldRect(forParagraph: position), rect.contains(point) {
+        return position
+      }
+      if let indicatorRect = headingCollapsedIndicatorRect(forParagraph: position),
+        indicatorRect.contains(point)
+      {
         return position
       }
     }
     return nil
+  }
+
+  public func foldableHeadingParagraphID(at point: CGPoint) -> Int? {
+    guard let model, count > 0 else { return nil }
+    let position = paragraphIndex(atY: point.y)
+    guard position >= 0, position < model.document.count,
+      !isCollapsedPosition(position),
+      hasHeadingBody(at: position, in: model.document)
+    else { return nil }
+    let lineTop = top(of: position)
+    let lineBottom =
+      lineTop + (position < index.heights.count ? index.heights[position] : 0)
+    guard point.y >= lineTop - 4, point.y <= lineBottom + 4 else { return nil }
+    return model.document.paragraphs[position].id
   }
 
   public func checkboxRects(in rect: CGRect) -> [CGRect] {
@@ -963,10 +1688,31 @@ public final class NoteLayout {
     return attachmentProvider.cachedDescriptor(for: reference, maxWidth: available).kind == .image
   }
 
+  private func rawHeadingFoldRect(forParagraph index: Int) -> CGRect? {
+    let paragraphLayout = layout(index)
+    guard let firstLine = paragraphLayout.lines.first else { return nil }
+    let controlSize = Self.headingFoldControlSize
+    let x: CGFloat
+    if padding >= controlSize + Self.headingFoldControlGap {
+      x = padding - controlSize - Self.headingFoldControlGap
+    } else {
+      let lineWidth =
+        firstLine.line.map { CGFloat(CTLineGetTypographicBounds($0, nil, nil, nil)) } ?? 0
+      let textEndX = padding + paragraphLayout.inset + firstLine.x + lineWidth
+      let maxX = max(0, width - controlSize)
+      x = min(textEndX + Self.headingFoldTrailingGap, maxX)
+    }
+    let lineTop = top(of: index) + firstLine.top
+    let y = lineTop + round((firstLine.height - controlSize) / 2)
+    return CGRect(x: x, y: y, width: controlSize, height: controlSize)
+  }
+
   private func drawHeadingFoldDecorations(forParagraph position: Int, in context: CGContext) {
-    guard let model, let foldRect = headingFoldRect(forParagraph: position) else { return }
+    guard let model else { return }
     let isCollapsed = isHeadingCollapsed(at: position, in: model.document)
-    drawHeadingChevron(in: context, rect: foldRect, isCollapsed: isCollapsed)
+    if let foldRect = headingFoldRect(forParagraph: position) {
+      drawHeadingChevron(in: context, rect: foldRect, isCollapsed: isCollapsed)
+    }
     if isCollapsed, let indicatorRect = headingCollapsedIndicatorRect(forParagraph: position) {
       drawHeadingCollapsedIndicator(in: context, rect: indicatorRect)
     }
@@ -1038,10 +1784,15 @@ public final class NoteLayout {
     let generation = metricsGenerations[paragraph.id] ?? 0
     let edges = position < blockEdges.count ? blockEdges[position] : []
     let expectedHighlightGeneration = expectedCodeHighlightGeneration(for: paragraph)
+    let expectedBlankCompact = model.map { isBlankLineCompact(at: position, in: $0) } ?? false
+    let expectedFencePresentation =
+      model.map { codeFencePresentation(at: position, in: $0) } ?? .raw
     return stamp.isMeasured && stamp.version == paragraph.version && stamp.width == width
       && stamp.theme == theme.identifier && stamp.metricsGeneration == generation
       && stamp.providerGeneration == providerGeneration
       && stamp.codeHighlightGeneration == expectedHighlightGeneration && stamp.edges == edges
+      && stamp.isBlankLineCompact == expectedBlankCompact
+      && stamp.codeFencePresentation == expectedFencePresentation
   }
 
   private func height(of paragraph: Paragraph) -> CGFloat {
@@ -1050,19 +1801,29 @@ public final class NoteLayout {
     let generation = metricsGenerations[paragraph.id] ?? 0
     let edges = paragraph.position < blockEdges.count ? blockEdges[paragraph.position] : []
     let expectedHighlightGeneration = expectedCodeHighlightGeneration(for: paragraph)
+    let isCompactBlank = model.map { isBlankLineCompact(at: paragraph.position, in: $0) } ?? false
+    let fencePresentation =
+      model.map { codeFencePresentation(at: paragraph.position, in: $0) } ?? .raw
     if stamp.version == paragraph.version, stamp.width == width, stamp.theme == theme.identifier,
       stamp.metricsGeneration == generation, stamp.providerGeneration == providerGeneration,
       stamp.codeHighlightGeneration == expectedHighlightGeneration,
-      stamp.edges == edges
+      stamp.edges == edges,
+      stamp.isBlankLineCompact == isCompactBlank,
+      stamp.codeFencePresentation == fencePresentation
     {
       return paragraph.height
     }
-    let estimate = estimatedHeight(paragraph.content, edges: edges)
+    let estimate = estimatedHeight(
+      paragraph.content,
+      edges: edges,
+      isBlankLineCompact: isCompactBlank,
+      codeFencePresentation: fencePresentation)
     paragraph.height = estimate
     paragraph.heightStamp = HeightStamp(
       version: paragraph.version, width: width, theme: theme.identifier, isMeasured: false,
       metricsGeneration: generation, providerGeneration: providerGeneration,
-      codeHighlightGeneration: expectedHighlightGeneration, edges: edges)
+      codeHighlightGeneration: expectedHighlightGeneration, edges: edges,
+      isBlankLineCompact: isCompactBlank, codeFencePresentation: fencePresentation)
     return estimate
   }
 
@@ -1188,10 +1949,20 @@ public final class NoteLayout {
     codeLanguages = [String](repeating: "", count: paragraphs.count)
     codeBlockRegions = []
     codeBlockIndices = [Int?](repeating: nil, count: paragraphs.count)
+    codeFenceBlockRanges = [:]
+    codeFenceRanges = []
+    openingFencePositions = []
     var currentAlert: AlertKind?
     var currentAlertQuote = 0
-    var currentCode: (opener: LineContent, language: String)?
+    var currentCode: (opener: LineContent, language: String, startPosition: Int)?
     var openCodeBlock: OpenCodeBlock?
+    func closePendingFence(endingAt endPosition: Int) {
+      guard let open = currentCode else { return }
+      let range = open.startPosition...max(open.startPosition, endPosition)
+      codeFenceBlockRanges[open.startPosition] = range
+      codeFenceRanges.append(range)
+      currentCode = nil
+    }
     func flushCodeBlock(endingAt end: Int) {
       guard let open = openCodeBlock, open.start < end else {
         openCodeBlock = nil
@@ -1211,7 +1982,7 @@ public final class NoteLayout {
       let block = content.block
       if let opener = currentCode?.opener, StructureRules.leavesContainer(content, openedBy: opener)
       {
-        currentCode = nil
+        closePendingFence(endingAt: position - 1)
       }
       let previous = position > 0 ? paragraphs[position - 1].content.block : nil
       let next = position + 1 < paragraphs.count ? paragraphs[position + 1].content.block : nil
@@ -1234,11 +2005,16 @@ public final class NoteLayout {
       switch block.kind {
       case .fence:
         flushCodeBlock(endingAt: position)
-        if currentCode != nil {
+        if let open = currentCode {
+          let range = open.startPosition...position
+          codeFenceBlockRanges[open.startPosition] = range
+          codeFenceBlockRanges[position] = range
+          codeFenceRanges.append(range)
           currentCode = nil
         } else {
           let token = content.string.split(whereSeparator: { $0 == " " || $0 == "\t" }).first
-          currentCode = (content, token.map(String.init) ?? "")
+          openingFencePositions.insert(position)
+          currentCode = (content, token.map(String.init) ?? "", position)
         }
       case .code:
         let language = currentCode?.language ?? ""
@@ -1262,7 +2038,7 @@ public final class NoteLayout {
         }
       default:
         flushCodeBlock(endingAt: position)
-        currentCode = nil
+        closePendingFence(endingAt: position - 1)
       }
       if case .alert(let kind) = block.kind {
         currentAlert = kind
@@ -1281,6 +2057,7 @@ public final class NoteLayout {
       lists.append(content, at: position)
     }
     flushCodeBlock(endingAt: paragraphs.count)
+    closePendingFence(endingAt: paragraphs.count - 1)
     if !codeHighlightCache.isEmpty {
       let activeIDs = Set(codeBlockRegions.lazy.map(\.id))
       codeHighlightCache = codeHighlightCache.filter { activeIDs.contains($0.key) }
@@ -1385,6 +2162,97 @@ public final class NoteLayout {
 
   // MARK: Estimation
 
+  private func tableBounds(at position: Int, in model: EditorModel) -> TableBounds? {
+    let paragraphs = model.document.paragraphs
+    guard position >= 0, position < paragraphs.count else { return nil }
+    let block = paragraphs[position].content.block
+    guard block.kind.isTable else { return nil }
+    let quote = block.quote
+    var start = position
+    while start > 0, paragraphs[start].content.block.kind != .tableHeader {
+      let prev = paragraphs[start - 1].content.block
+      guard prev.kind.isTable, prev.quote == quote else { break }
+      start -= 1
+    }
+    guard paragraphs[start].content.block.kind == .tableHeader,
+      paragraphs[start].content.block.quote == quote
+    else { return nil }
+    let delimiter = start + 1
+    guard delimiter < paragraphs.count,
+      case .tableDelimiter = paragraphs[delimiter].content.block.kind,
+      paragraphs[delimiter].content.block.quote == quote
+    else { return nil }
+    var end = delimiter
+    while end + 1 < paragraphs.count,
+      paragraphs[end + 1].content.block.kind == .tableRow,
+      paragraphs[end + 1].content.block.quote == quote
+    {
+      end += 1
+    }
+    return TableBounds(start: start, delimiter: delimiter, end: end)
+  }
+
+  private func resetInteractiveDisplayTracking() {
+    lastActiveFocusRange = nil
+    lastInteractiveStructureVersion = -1
+    lastInteractiveBlockVersion = -1
+    lastInteractiveContentVersion = -1
+    expandedInteractiveParagraphIDs.removeAll()
+  }
+
+  private func prunePreviewTableColumnWidths(in model: EditorModel) {
+    guard !previewTableColumnWidths.isEmpty else { return }
+    let paragraphs = model.document.paragraphs
+    var validHeaderIDs: Set<Int> = []
+    for (position, paragraph) in paragraphs.enumerated()
+    where paragraph.content.block.kind == .tableHeader {
+      if tableBounds(at: position, in: model) != nil {
+        validHeaderIDs.insert(paragraph.id)
+      }
+    }
+    let removedIDs = previewTableColumnWidths.keys.filter { !validHeaderIDs.contains($0) }
+    guard !removedIDs.isEmpty else { return }
+    for id in removedIDs {
+      previewTableColumnWidths.removeValue(forKey: id)
+      tableMemo.removeValue(forKey: id)
+      tableControlGeometryCache.removeValue(forKey: id)
+    }
+  }
+
+  private func effectiveTableHorizontalOffset(forParagraphAt position: Int) -> CGFloat {
+    guard tableOverflowMode == .scroll, let model,
+      position >= 0, position < model.document.count,
+      model.document.paragraphs[position].content.block.kind.isTable,
+      let bounds = tableBounds(at: position, in: model)
+    else { return 0 }
+    return tableHorizontalOffset(forHeaderParagraphID: model.document.paragraphs[bounds.start].id)
+  }
+
+  private func visibleTableHorizontalSpan(
+    forParagraphAt position: Int
+  ) -> (minX: CGFloat, maxX: CGFloat)? {
+    guard tableOverflowMode == .scroll, let model,
+      position >= 0, position < model.document.count,
+      let bounds = tableBounds(at: position, in: model),
+      maxTableHorizontalOffset(forTableAt: bounds.start) > 0
+    else { return nil }
+    let quoteInset = CGFloat(model.document.paragraphs[bounds.start].content.block.quote) * 14
+    let availableTableWidth = max(0, width - padding * 2 - quoteInset)
+    let minX = padding + quoteInset
+    return (minX: minX, maxX: minX + availableTableWidth)
+  }
+
+  private func clipHorizontal(
+    _ rect: CGRect, to span: (minX: CGFloat, maxX: CGFloat)?
+  ) -> CGRect? {
+    guard let span else { return rect }
+    let clippedMinX = max(span.minX, rect.minX)
+    let clippedMaxX = min(span.maxX, rect.maxX)
+    guard clippedMaxX > clippedMinX else { return nil }
+    return CGRect(
+      x: clippedMinX, y: rect.minY, width: clippedMaxX - clippedMinX, height: rect.height)
+  }
+
   private func tableGeometry(at position: Int, _ model: EditorModel) -> TableGeometry {
     let paragraphs = model.document.paragraphs
     var header = position
@@ -1395,13 +2263,17 @@ public final class NoteLayout {
     }
     let headerID = paragraphs[header].id
     if model.marked == nil, let memo = tableMemo[headerID] { return memo }
-    var widths: [CGFloat] = []
+    var naturalWidths: [CGFloat] = []
     var alignments: [TableAlignment] = []
+    var delimiterWidths: [Double?]?
     var cursor = header
     while cursor < paragraphs.count, paragraphs[cursor].content.block.kind.isTable {
       if cursor > header, paragraphs[cursor].content.block.kind == .tableHeader { break }
       let paragraph = paragraphs[cursor]
-      if case .tableDelimiter(let found) = paragraph.content.block.kind { alignments = found }
+      if case .tableDelimiter(let found) = paragraph.content.block.kind {
+        alignments = found
+        delimiterWidths = paragraph.content.block.tableColumnWidths
+      }
       if paragraph.content.block.kind.isTableCells {
         let marked = model.marked?.paragraph == cursor ? model.marked : nil
         let key = CellKey(version: paragraph.version, theme: theme.identifier, marked: marked)
@@ -1415,18 +2287,197 @@ public final class NoteLayout {
           cellCache[paragraph.id] = (key, cells)
         }
         for (column, width) in cells.enumerated() {
-          if column < widths.count {
-            widths[column] = max(widths[column], width)
+          if column < naturalWidths.count {
+            naturalWidths[column] = max(naturalWidths[column], width)
           } else {
-            widths.append(width)
+            naturalWidths.append(width)
           }
         }
       }
       cursor += 1
     }
-    let geometry = TableGeometry(columnWidths: widths.map { max(28, $0) }, alignments: alignments)
+    let previewWidths = previewTableColumnWidths[headerID]
+    let columnCount = max(naturalWidths.count, alignments.count)
+    let minExplicit = CGFloat(BlockStyle.minimumTableColumnWidth)
+    let maxExplicit = CGFloat(BlockStyle.maximumTableColumnWidth)
+    var resolvedWidths: [CGFloat] = []
+    var explicitWidths: [CGFloat?] = []
+    resolvedWidths.reserveCapacity(columnCount)
+    explicitWidths.reserveCapacity(columnCount)
+    for column in 0..<columnCount {
+      let chosenExplicit: CGFloat?
+      if let previewWidths {
+        chosenExplicit = column < previewWidths.count ? previewWidths[column] : nil
+      } else if let delimiterWidths, column < delimiterWidths.count,
+        let stored = delimiterWidths[column]
+      {
+        chosenExplicit = CGFloat(stored)
+      } else {
+        chosenExplicit = nil
+      }
+      if let explicit = chosenExplicit, explicit.isFinite, explicit > 0 {
+        let clamped = max(minExplicit, min(explicit, maxExplicit))
+        resolvedWidths.append(clamped)
+        explicitWidths.append(clamped)
+      } else {
+        let natural = column < naturalWidths.count ? naturalWidths[column] : 0
+        resolvedWidths.append(max(28, natural))
+        explicitWidths.append(nil)
+      }
+    }
+    let hasExplicit = explicitWidths.contains { $0 != nil }
+    let geometry = TableGeometry(
+      columnWidths: resolvedWidths, alignments: alignments,
+      explicitColumnWidths: hasExplicit ? explicitWidths : [])
     if model.marked == nil { tableMemo[headerID] = geometry }
     return geometry
+  }
+
+  private func activeFocusParagraphRange(in model: EditorModel) -> ClosedRange<Int>? {
+    let count = model.document.count
+    guard count > 0 else { return nil }
+    var lower = min(max(0, model.caret.paragraph), count - 1)
+    var upper = lower
+    if let selection = model.selection {
+      lower = min(lower, max(0, selection.start.paragraph))
+      upper = max(upper, min(count - 1, selection.end.paragraph))
+    }
+    if let marked = model.marked {
+      lower = min(lower, max(0, marked.paragraph))
+      let markedUpper = marked.replacedEnd?.paragraph ?? marked.paragraph
+      upper = max(upper, min(count - 1, markedUpper))
+    }
+    return lower...max(lower, upper)
+  }
+
+  private func isBlankLineCompact(at position: Int, in model: EditorModel) -> Bool {
+    guard position >= 0, position < model.document.count else { return false }
+    let paragraph = model.document.paragraphs[position]
+    let block = paragraph.content.block
+    guard block.kind == .paragraph, block.quote == 0, !block.isListContinuation,
+      paragraph.content.isEmpty
+    else { return false }
+    if position < displayMathRoles.count, displayMathRoles[position] != nil {
+      return false
+    }
+    if model.marked?.paragraph == position {
+      return false
+    }
+    switch theme.blankLineDisplayMode {
+    case .fullLine:
+      return false
+    case .fixed:
+      return true
+    case .compactBetweenBlocks:
+      guard let focus = activeFocusParagraphRange(in: model) else { return true }
+      return !focus.contains(position)
+    }
+  }
+
+  private func codeFencePresentation(
+    at position: Int, in model: EditorModel
+  ) -> ParagraphLayout.CodeFencePresentation {
+    guard codeFenceDisplayMode == .hideWhenInactive,
+      position >= 0, position < model.document.count
+    else { return .raw }
+    let paragraph = model.document.paragraphs[position]
+    guard paragraph.content.block.kind.isFence else { return .raw }
+    if let range = codeFenceBlockRanges[position],
+      let focus = activeFocusParagraphRange(in: model),
+      range.overlaps(focus)
+    {
+      return .raw
+    }
+    if openingFencePositions.contains(position),
+      !paragraph.content.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return .languageLabel
+    }
+    return .hidden
+  }
+
+  private func hasHeadingBody(at index: Int, in document: NoteDocument) -> Bool {
+    let paragraphs = document.paragraphs
+    guard index >= 0, index + 1 < paragraphs.count,
+      case .heading(let level) = paragraphs[index].content.block.kind
+    else { return false }
+    if case .heading(let nextLevel) = paragraphs[index + 1].content.block.kind,
+      nextLevel <= level
+    {
+      return false
+    }
+    return true
+  }
+
+  private func codeFenceRangeIndices(overlapping range: ClosedRange<Int>) -> Range<Int> {
+    guard !codeFenceRanges.isEmpty else { return 0..<0 }
+    var low = 0
+    var high = codeFenceRanges.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      if codeFenceRanges[mid].upperBound < range.lowerBound {
+        low = mid + 1
+      } else {
+        high = mid
+      }
+    }
+    let start = low
+    var end = start
+    while end < codeFenceRanges.count, codeFenceRanges[end].lowerBound <= range.upperBound {
+      end += 1
+    }
+    return start..<end
+  }
+
+  private static func symmetricDifferenceRanges(
+    _ lhs: ClosedRange<Int>, _ rhs: ClosedRange<Int>
+  ) -> [ClosedRange<Int>] {
+    guard lhs.overlaps(rhs) else { return [lhs, rhs] }
+    var result: [ClosedRange<Int>] = []
+    if lhs.lowerBound < rhs.lowerBound {
+      result.append(lhs.lowerBound...(rhs.lowerBound - 1))
+    } else if rhs.lowerBound < lhs.lowerBound {
+      result.append(rhs.lowerBound...(lhs.lowerBound - 1))
+    }
+    if lhs.upperBound > rhs.upperBound {
+      result.append((rhs.upperBound + 1)...lhs.upperBound)
+    } else if rhs.upperBound > lhs.upperBound {
+      result.append((lhs.upperBound + 1)...rhs.upperBound)
+    }
+    return result
+  }
+
+  private func setIndexHeight(_ position: Int, _ height: CGFloat) {
+    if index.set(position, height) {
+      heightGeneration += 1
+    }
+  }
+
+  private func pruneAndClampTableHorizontalOffsets(in model: EditorModel) {
+    guard !tableHorizontalOffsets.isEmpty else { return }
+    guard tableOverflowMode == .scroll else {
+      tableHorizontalOffsets.removeAll()
+      return
+    }
+    let paragraphs = model.document.paragraphs
+    var updated: [Int: CGFloat] = [:]
+    updated.reserveCapacity(tableHorizontalOffsets.count)
+    for (headerID, offset) in tableHorizontalOffsets {
+      let position = model.document.indexOf(headerID)
+      guard position >= 0, position < paragraphs.count,
+        paragraphs[position].content.block.kind == .tableHeader,
+        tableBounds(at: position, in: model) != nil
+      else { continue }
+      let maxOffset = maxTableHorizontalOffset(forTableAt: position)
+      let clamped = min(max(0, offset), maxOffset)
+      if clamped > 0 {
+        updated[headerID] = clamped
+      }
+    }
+    if updated != tableHorizontalOffsets {
+      tableHorizontalOffsets = updated
+      tableControlGeometryCache.removeAll(keepingCapacity: true)
+    }
   }
 
   private func trim(keeping window: Range<Int>, pinned: [Int]) {

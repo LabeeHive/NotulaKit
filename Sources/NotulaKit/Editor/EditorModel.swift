@@ -151,6 +151,18 @@ public final class EditorModel {
     return ModelPosition(id: document.paragraphs[index].id, offset: max(0, position.offset))
   }
 
+  package func restoreRevision(_ value: Int) {
+    revision = value
+  }
+
+  package static func sanitizeForTableCell(_ text: String) -> String {
+    text
+      .replacingOccurrences(of: "\r\n", with: " ")
+      .replacingOccurrences(of: "\r", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
+      .replacingOccurrences(of: "\t", with: " ")
+  }
+
   // MARK: Transactions
 
   @discardableResult
@@ -252,16 +264,14 @@ public final class EditorModel {
   // MARK: Typing
 
   public func insert(_ text: String) {
-    if marked == nil, !text.isEmpty { moveOffAlertTitle() }
     let targetIndex = marked?.paragraph ?? (selection?.start.paragraph ?? caret.paragraph)
-    let text =
-      document.paragraphs[targetIndex].content.block.kind.isTable
-      ? text.replacingOccurrences(of: "\t", with: " ") : text
-    if case .tableDelimiter = document.paragraphs[targetIndex].content.block.kind {
+    let targetKind = document.paragraphs[targetIndex].content.block.kind
+    if case .tableDelimiter = targetKind {
       marked = nil
       markedSelection = nil
       return
     }
+    let text = targetKind.isTableCells ? Self.sanitizeForTableCell(text) : text
     var origin = Origin.input
     var operations: [Operation] = []
     var at = caretPosition
@@ -280,16 +290,31 @@ public final class EditorModel {
       operations = Edits.deleteRange(document, modelSelection)
       at = modelPosition(range.start)
     }
-    if !text.isEmpty, operations.isEmpty, let paragraph = document.paragraph(withID: at.id),
-      StructureRules.needsFollowingParagraph(paragraph, in: document)
-    {
-      let id = document.allocateID()
-      let content = LineContent(block: BlockStyle(quote: paragraph.content.block.quote))
-      operations.append(
-        .insertParagraphs(afterID: at.id, items: [ParagraphItem(id: id, content: content)]))
-      at = ModelPosition(id: id, offset: 0)
-    }
     let styles = pendingStyles
+    if !text.isEmpty, operations.isEmpty, let paragraph = document.paragraph(withID: at.id) {
+      if paragraph.content.block.kind.isAlert {
+        guard let existingBody = existingEmptyAlertBody(after: paragraph) else {
+          insertFollowingParagraphs(
+            after: paragraph.id,
+            text: text,
+            quote: 1,
+            styles: styles,
+            origin: (text.contains("\n") || text.contains("\r")) ? .paste : origin,
+            appliesInputRules: !(text.contains("\n") || text.contains("\r")))
+          return
+        }
+        at = ModelPosition(id: existingBody.id, offset: 0)
+      } else if StructureRules.needsFollowingParagraph(paragraph, in: document) {
+        insertFollowingParagraphs(
+          after: paragraph.id,
+          text: text,
+          quote: paragraph.content.block.quote,
+          styles: styles,
+          origin: (text.contains("\n") || text.contains("\r")) ? .paste : origin,
+          appliesInputRules: !(text.contains("\n") || text.contains("\r")))
+        return
+      }
+    }
     if text.contains("\n") || text.contains("\r") {
       let result = Edits.insertPlain(document, at: at, text, styles: styles)
       run(operations + result.operations, origin: .paste, caretAfter: result.caret)
@@ -334,9 +359,11 @@ public final class EditorModel {
       target.content.isEmpty, target.content.block == .paragraph,
       !target.content.isAutomaticFormattingDisabled, !source.contains(where: { $0.isNewline })
     else { return false }
-    guard let line = document.parseAttachmentLine(source, adapters: adapters) else {
+    guard var line = document.parseAttachmentLine(source, adapters: adapters) else {
       return false
     }
+    line.hasLeadingBOM = target.content.hasLeadingBOM
+    line.originalLineEnding = target.content.originalLineEnding
     return run(
       [.setContent(id: target.id, content: line)], origin: .paste,
       caretAfter: ModelPosition(id: target.id, offset: line.length)) != nil
@@ -345,30 +372,43 @@ public final class EditorModel {
   public func insertPlainText(_ text: String) {
     guard !text.isEmpty else { return }
     commitMarked()
-    moveOffAlertTitle()
     let targetIndex = selection?.start.paragraph ?? caret.paragraph
-    if case .tableDelimiter = document.paragraphs[targetIndex].content.block.kind {
+    let targetKind = document.paragraphs[targetIndex].content.block.kind
+    if case .tableDelimiter = targetKind {
       return
     }
-    let sanitized =
-      document.paragraphs[targetIndex].content.block.kind.isTable
-      ? text.replacingOccurrences(of: "\t", with: " ") : text
+    let sanitized = targetKind.isTableCells ? Self.sanitizeForTableCell(text) : text
     var operations: [Operation] = []
     var at = caretPosition
     if let range = selection {
       operations = Edits.deleteRange(document, modelSelection)
       at = modelPosition(range.start)
     }
-    if operations.isEmpty, let paragraph = document.paragraph(withID: at.id),
-      StructureRules.needsFollowingParagraph(paragraph, in: document)
-    {
-      let id = document.allocateID()
-      let content = LineContent(block: BlockStyle(quote: paragraph.content.block.quote))
-      operations.append(
-        .insertParagraphs(afterID: at.id, items: [ParagraphItem(id: id, content: content)]))
-      at = ModelPosition(id: id, offset: 0)
-    }
     let styles = pendingStyles
+    if operations.isEmpty, let paragraph = document.paragraph(withID: at.id) {
+      if paragraph.content.block.kind.isAlert {
+        guard let existingBody = existingEmptyAlertBody(after: paragraph) else {
+          insertFollowingParagraphs(
+            after: paragraph.id,
+            text: sanitized,
+            quote: 1,
+            styles: styles,
+            origin: .paste,
+            appliesInputRules: false)
+          return
+        }
+        at = ModelPosition(id: existingBody.id, offset: 0)
+      } else if StructureRules.needsFollowingParagraph(paragraph, in: document) {
+        insertFollowingParagraphs(
+          after: paragraph.id,
+          text: sanitized,
+          quote: paragraph.content.block.quote,
+          styles: styles,
+          origin: .paste,
+          appliesInputRules: false)
+        return
+      }
+    }
     let result = Edits.insertPlain(document, at: at, sanitized, styles: styles)
     guard run(operations + result.operations, origin: .paste, caretAfter: result.caret) != nil
     else { return }
@@ -507,12 +547,44 @@ public final class EditorModel {
       return
     }
     guard position.paragraph > 0 else { return }
-    let previous = document.paragraphs[position.paragraph - 1]
-    if previous.content.block.kind == .rule || previous.content.block.kind.isAttachment {
-      run(
-        [.removeParagraphs(ids: [previous.id])], origin: .input,
-        caretAfter: ModelPosition(id: paragraph.id, offset: 0))
+    let previousIndex = position.paragraph - 1
+    let previous = document.paragraphs[previousIndex]
+    if block.kind == .rule || block.kind.isAttachment {
+      var operations: [Operation] = [.removeParagraphs(ids: [paragraph.id])]
+      if block.quote == 0,
+        let separator = EditorBlockBoundary.postDeleteQuoteSeparatorOperation(
+          removing: position.paragraph...position.paragraph, in: document.paragraphs,
+          document: document)
+      {
+        operations.append(separator)
+      }
+      let target = skippingDelimiter(
+        TextPosition(paragraph: previousIndex, offset: previous.length), forward: false)
+      run(operations, origin: .input, caretAfter: modelPosition(target))
       return
+    }
+    if case .fence = block.kind { return }
+    if previous.content.block.kind == .rule || previous.content.block.kind.isAttachment {
+      var operations: [Operation] = [.removeParagraphs(ids: [previous.id])]
+      if let bom = EditorBlockBoundary.leadingBOMTransferOperation(
+        removing: previousIndex...previousIndex, in: document.paragraphs)
+      {
+        operations.append(bom)
+      }
+      if previous.content.block.quote == 0,
+        let separator = EditorBlockBoundary.postDeleteQuoteSeparatorOperation(
+          removing: previousIndex...previousIndex, in: document.paragraphs, document: document)
+      {
+        operations.append(separator)
+      }
+      run(operations, origin: .input, caretAfter: ModelPosition(id: paragraph.id, offset: 0))
+      return
+    }
+    switch previous.content.block.kind {
+    case .tableDelimiter, .fence, .alert:
+      return
+    default:
+      break
     }
     run(
       [.join(id: previous.id, nextID: paragraph.id, restoring: nil)], origin: .input,
@@ -529,18 +601,53 @@ public final class EditorModel {
     if tableDeleteForward() { return }
     let position = caret
     let paragraph = document.paragraphs[position.paragraph]
+    if paragraph.content.block.kind.isAlert { return }
+    if case .fence = paragraph.content.block.kind,
+      StructureRules.needsFollowingParagraph(paragraph, in: document)
+        || position.offset == paragraph.length
+    {
+      return
+    }
     if position.offset < paragraph.length {
       let end = nextBoundary(in: paragraph.content.text, from: position.offset)
       run(
         [.replaceText(id: paragraph.id, from: position.offset, to: end, insert: [], styles: nil)],
         origin: .input, caretAfter: caretPosition)
     } else if position.paragraph + 1 < document.count {
-      let next = document.paragraphs[position.paragraph + 1]
+      let nextIndex = position.paragraph + 1
+      let next = document.paragraphs[nextIndex]
       if paragraph.content.block.kind.isAttachment || paragraph.content.block.kind == .rule {
-        run(
-          [.removeParagraphs(ids: [paragraph.id])], origin: .input,
-          caretAfter: ModelPosition(id: next.id, offset: 0))
+        var operations: [Operation] = [.removeParagraphs(ids: [paragraph.id])]
+        if let bom = EditorBlockBoundary.leadingBOMTransferOperation(
+          removing: position.paragraph...position.paragraph, in: document.paragraphs)
+        {
+          operations.append(bom)
+        }
+        if paragraph.content.block.quote == 0,
+          let separator = EditorBlockBoundary.postDeleteQuoteSeparatorOperation(
+            removing: position.paragraph...position.paragraph, in: document.paragraphs,
+            document: document)
+        {
+          operations.append(separator)
+        }
+        run(operations, origin: .input, caretAfter: ModelPosition(id: next.id, offset: 0))
         return
+      }
+      switch next.content.block.kind {
+      case .tableHeader, .tableDelimiter, .tableRow, .fence, .alert:
+        return
+      case .rule, .attachment:
+        var operations: [Operation] = [.removeParagraphs(ids: [next.id])]
+        if next.content.block.quote == 0,
+          let separator = EditorBlockBoundary.postDeleteQuoteSeparatorOperation(
+            removing: nextIndex...nextIndex, in: document.paragraphs, document: document)
+        {
+          operations.append(separator)
+        }
+        run(operations, origin: .input, caretAfter: caretPosition)
+        return
+      default:
+        break
       }
       run(
         [.join(id: paragraph.id, nextID: next.id, restoring: nil)], origin: .input,
@@ -574,13 +681,29 @@ public final class EditorModel {
 
   public func setBlock(_ make: (BlockStyle) -> BlockStyle) {
     commitMarked()
+    let targetRange = selectedParagraphRange()
     var operations: [Operation] = []
-    for index in selectedParagraphRange() {
+    var promotedQuotes: [Int: Int] = [:]
+    for index in targetRange {
       let paragraph = document.paragraphs[index]
       let updated = make(paragraph.content.block)
       if updated != paragraph.content.block {
+        if paragraph.content.block.quote == 0 && updated.quote > 0 {
+          promotedQuotes[index] = updated.quote
+        }
         operations.append(
           .setContent(id: paragraph.id, content: paragraph.content.withBlock(updated)))
+      }
+    }
+    guard !operations.isEmpty else { return }
+    if !promotedQuotes.isEmpty {
+      let separators = EditorBlockBoundary.quoteBoundarySeparatorOperations(
+        around: targetRange, in: document.paragraphs, document: document)
+      if let before = separators.before, promotedQuotes[targetRange.lowerBound] != nil {
+        operations.append(before)
+      }
+      if let after = separators.after, promotedQuotes[targetRange.upperBound] != nil {
+        operations.append(after)
       }
     }
     run(operations, origin: .command, caretAfter: nil)
@@ -684,7 +807,13 @@ public final class EditorModel {
   // MARK: Composition
 
   public func setMarked(_ text: String, selected: Range<Int>) {
-    if marked == nil, !text.isEmpty { moveOffAlertTitle() }
+    if marked == nil, selection == nil, !text.isEmpty,
+      let paragraph = document.paragraph(withID: caretPosition.id),
+      paragraph.content.block.kind.isAlert,
+      let existingBody = existingEmptyAlertBody(after: paragraph)
+    {
+      caretPosition = ModelPosition(id: existingBody.id, offset: 0)
+    }
     let targetIndex = marked?.paragraph ?? (selection?.start.paragraph ?? caret.paragraph)
     if case .tableDelimiter = document.paragraphs[targetIndex].content.block.kind {
       marked = nil
@@ -943,9 +1072,11 @@ public final class EditorModel {
     {
       let codeID = document.allocateID()
       let closeID = document.allocateID()
-      let opening = LineContent(
+      var opening = LineContent(
         text: Array(fence.info.utf16),
         block: BlockStyle(kind: .fence(marker: fence.marker), quote: block.quote))
+      opening.hasLeadingBOM = content.hasLeadingBOM
+      opening.originalLineEnding = content.originalLineEnding
       let closing = LineContent(
         block: BlockStyle(kind: .fence(marker: fence.marker), quote: block.quote))
       run(
@@ -1068,21 +1199,57 @@ public final class EditorModel {
       index == 0 || document.paragraphs[index - 1].content.block.quote == 0,
       let kind = AlertKind.parse(content.text)
     {
+      var alertContent = LineContent(block: BlockStyle(kind: .alert(kind), quote: 1))
+      alertContent.hasLeadingBOM = content.hasLeadingBOM
+      alertContent.originalLineEnding = content.originalLineEnding
       run(
-        [
-          .setContent(
-            id: paragraphID, content: LineContent(block: BlockStyle(kind: .alert(kind), quote: 1)))
-        ],
+        [.setContent(id: paragraphID, content: alertContent)],
         origin: .inputRule, caretAfter: ModelPosition(id: paragraphID, offset: 0))
       pendingStyles = nil
       return
     }
     let result = document.applyBlockOrInlineInputRule(to: paragraph.content, caret: offset)
     guard let result else { return }
+    var updated = result.content
+    if updated.originalLineEnding == nil { updated.originalLineEnding = content.originalLineEnding }
+    if content.hasLeadingBOM { updated.hasLeadingBOM = true }
     run(
-      [.setContent(id: paragraphID, content: result.content)], origin: .inputRule,
+      [.setContent(id: paragraphID, content: updated)], origin: .inputRule,
       caretAfter: ModelPosition(id: paragraphID, offset: result.caretOffset))
     pendingStyles = nil
+  }
+
+  private func insertFollowingParagraphs(
+    after anchorID: Int,
+    text: String,
+    quote: Int,
+    styles: Set<InlineStyle>?,
+    origin: Origin,
+    appliesInputRules: Bool
+  ) {
+    let rawLines = text.split(
+      omittingEmptySubsequences: false,
+      whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }
+    ).map { Array($0.utf16) }
+    var items: [ParagraphItem] = []
+    items.reserveCapacity(rawLines.count)
+    for units in rawLines {
+      let spans =
+        styles.flatMap { set in
+          units.isEmpty ? nil : set.map { InlineSpan(0..<units.count, $0) }
+        } ?? []
+      let content = LineContent(text: units, spans: spans, block: BlockStyle(quote: quote))
+      items.append(ParagraphItem(id: document.allocateID(), content: content))
+    }
+    guard let last = items.last else { return }
+    let after = ModelPosition(id: last.id, offset: last.content.length)
+    guard
+      run([.insertParagraphs(afterID: anchorID, items: items)], origin: origin, caretAfter: after)
+        != nil
+    else { return }
+    pendingStyles = styles
+    guard appliesInputRules, items.count == 1, !isSuppressingInputRules else { return }
+    applyInputRules(paragraphID: last.id, typedAt: after.offset)
   }
 
   private func canChangeStructure(_ operations: [Operation]) -> Bool {
@@ -1156,25 +1323,32 @@ extension BlockStyle {
 }
 
 extension EditorModel {
-  func moveOffAlertTitle() {
-    guard marked == nil, selection == nil else { return }
+  func existingEmptyAlertBody(after paragraph: Paragraph) -> Paragraph? {
+    let index = document.indexOf(paragraph.id)
+    guard index >= 0, index + 1 < document.count else { return nil }
+    let next = document.paragraphs[index + 1]
+    guard next.content.block.quote > 0, !next.content.block.kind.isAlert, next.content.isEmpty
+    else { return nil }
+    return next
+  }
+
+  @discardableResult
+  func moveOffAlertTitle() -> Bool {
+    guard marked == nil, selection == nil else { return false }
     let index = caret.paragraph
     let paragraph = document.paragraphs[index]
-    guard paragraph.content.block.kind.isAlert else { return }
-    if index + 1 < document.count {
-      let next = document.paragraphs[index + 1]
-      if next.content.block.quote > 0, !next.content.block.kind.isAlert, next.content.isEmpty {
-        setCaret(TextPosition(paragraph: index + 1, offset: 0))
-        return
-      }
+    guard paragraph.content.block.kind.isAlert else { return false }
+    if let next = existingEmptyAlertBody(after: paragraph) {
+      setCaret(TextPosition(paragraph: document.indexOf(next.id), offset: 0))
+      return false
     }
     let bodyID = document.allocateID()
-    run(
+    return run(
       [
         .insertParagraphs(
           afterID: paragraph.id,
           items: [ParagraphItem(id: bodyID, content: LineContent(block: BlockStyle(quote: 1)))])
-      ], origin: .input, caretAfter: ModelPosition(id: bodyID, offset: 0))
+      ], origin: .input, caretAfter: ModelPosition(id: bodyID, offset: 0)) != nil
   }
 
   func alertNewline(at position: ModelPosition) -> Bool {
@@ -1184,16 +1358,19 @@ extension EditorModel {
       moveOffAlertTitle()
       return true
     }
-    guard content.block.kind == .paragraph, content.block.quote == 1, content.spans.isEmpty,
+    guard !content.isAutomaticFormattingDisabled,
+      content.block.kind == .paragraph, content.block.quote == 1, content.spans.isEmpty,
       position.offset == content.length, let kind = AlertKind.parse(content.text)
     else { return false }
     let index = document.indexOf(paragraph.id)
     if index > 0, document.paragraphs[index - 1].content.block.quote > 0 { return false }
     let bodyID = document.allocateID()
+    var alertContent = LineContent(block: BlockStyle(kind: .alert(kind), quote: 1))
+    alertContent.hasLeadingBOM = content.hasLeadingBOM
+    alertContent.originalLineEnding = content.originalLineEnding
     run(
       [
-        .setContent(
-          id: paragraph.id, content: LineContent(block: BlockStyle(kind: .alert(kind), quote: 1))),
+        .setContent(id: paragraph.id, content: alertContent),
         .insertParagraphs(
           afterID: paragraph.id,
           items: [ParagraphItem(id: bodyID, content: LineContent(block: BlockStyle(quote: 1)))]),
@@ -1204,10 +1381,35 @@ extension EditorModel {
   func alertBackspace() -> Bool {
     let paragraph = document.paragraphs[caret.paragraph]
     guard paragraph.content.block.kind.isAlert else { return false }
+    guard isStandardGitHubAlert(paragraph.content) else { return true }
+    var replacement = LineContent(block: BlockStyle(quote: 1))
+    replacement.hasLeadingBOM = paragraph.content.hasLeadingBOM
+    replacement.originalLineEnding = paragraph.content.originalLineEnding
     run(
-      [.setContent(id: paragraph.id, content: LineContent(block: BlockStyle(quote: 1)))],
+      [.setContent(id: paragraph.id, content: replacement)],
       origin: .input, caretAfter: ModelPosition(id: paragraph.id, offset: 0))
     return true
+  }
+
+  private func isStandardGitHubAlert(_ content: LineContent) -> Bool {
+    guard case .alert = content.block.kind else { return false }
+    if let original = content.original,
+      let header = document.syntaxAdapter?.parseCalloutHeader(
+        Array(Self.stripLeadingQuoteMarkers(original).utf16))
+    {
+      return !header.hasTitle && header.fold == .none
+    }
+    return content.isEmpty
+  }
+
+  private static func stripLeadingQuoteMarkers(_ line: String) -> String {
+    var cursor = line.startIndex
+    while cursor < line.endIndex {
+      let character = line[cursor]
+      guard character == " " || character == "\t" || character == ">" else { break }
+      cursor = line.index(after: cursor)
+    }
+    return String(line[cursor...])
   }
 
   public func alertContext(of index: Int) -> Int? {
@@ -1223,38 +1425,7 @@ extension EditorModel {
 
   public func setAlert(_ kind: AlertKind) {
     commitMarked()
-    let range = selection ?? (caret, caret)
-    if let alertIndex = alertContext(of: range.start.paragraph) {
-      let alert = document.paragraphs[alertIndex]
-      run(
-        [
-          .setContent(
-            id: alert.id, content: LineContent(block: BlockStyle(kind: .alert(kind), quote: 1)))
-        ], origin: .command, caretAfter: nil)
-      return
-    }
-    var operations: [Operation] = []
-    for index in range.start.paragraph...range.end.paragraph {
-      let paragraph = document.paragraphs[index]
-      let block = paragraph.content.block
-      if block.quote != 1 {
-        operations.append(
-          .setContent(
-            id: paragraph.id,
-            content: paragraph.content.withBlock(
-              BlockStyle(kind: block.kind, depth: block.depth, quote: 1))))
-      }
-    }
-    let first = range.start.paragraph
-    operations.append(
-      .insertParagraphs(
-        afterID: first > 0 ? document.paragraphs[first - 1].id : nil,
-        items: [
-          ParagraphItem(
-            id: document.allocateID(),
-            content: LineContent(block: BlockStyle(kind: .alert(kind), quote: 1)))
-        ]))
-    run(operations, origin: .command, caretAfter: nil)
+    _ = EditorAlertOperations.setAlertKind(kind, in: self)
   }
 }
 
@@ -1268,8 +1439,13 @@ extension EditorModel {
     guard !paragraph.content.isAutomaticFormattingDisabled,
       let result = document.applyPendingInputRule(to: paragraph.content, at: position.offset)
     else { return }
+    var updated = result.content
+    if updated.originalLineEnding == nil {
+      updated.originalLineEnding = paragraph.content.originalLineEnding
+    }
+    if paragraph.content.hasLeadingBOM { updated.hasLeadingBOM = true }
     run(
-      [.setContent(id: paragraph.id, content: result.content)], origin: .inputRule,
+      [.setContent(id: paragraph.id, content: updated)], origin: .inputRule,
       caretAfter: ModelPosition(id: paragraph.id, offset: result.caretOffset))
   }
 
@@ -1298,15 +1474,19 @@ extension EditorModel {
     let paragraph = document.paragraphs[index]
     let content = paragraph.content
     let block = content.block
-    if block.kind == .paragraph, position.offset == content.length,
+    if block.kind == .paragraph, !content.isAutomaticFormattingDisabled,
+      position.offset == content.length,
       content.text.first == 0x7C, content.spans.isEmpty,
       let parsed = document.makeTableHeaderRow(fromPipeText: content.text, quote: block.quote),
       parsed.columnCount >= 2
     {
+      var headerContent = parsed.content
+      headerContent.hasLeadingBOM = content.hasLeadingBOM
+      headerContent.originalLineEnding = content.originalLineEnding
       let rowID = document.allocateID()
       run(
         [
-          .setContent(id: paragraph.id, content: parsed.content),
+          .setContent(id: paragraph.id, content: headerContent),
           .insertParagraphs(
             afterID: paragraph.id,
             items: [
@@ -1326,10 +1506,11 @@ extension EditorModel {
     guard block.kind.isTable else { return false }
     let columns = TableCellLayout.cellRanges(content.text).count
     if block.kind == .tableRow, content.text.allSatisfy({ $0 == TableCellLayout.separator }) {
+      var replacement = LineContent(block: BlockStyle(quote: block.quote))
+      replacement.hasLeadingBOM = content.hasLeadingBOM
+      replacement.originalLineEnding = content.originalLineEnding
       run(
-        [
-          .setContent(id: paragraph.id, content: LineContent(block: BlockStyle(quote: block.quote)))
-        ],
+        [.setContent(id: paragraph.id, content: replacement)],
         origin: .input, caretAfter: ModelPosition(id: paragraph.id, offset: 0))
       return true
     }
@@ -1396,8 +1577,9 @@ extension EditorModel {
     }
     var previous = position.paragraph - 1
     if isDelimiter(previous) { previous -= 1 }
-    if previous >= 0, document.paragraphs[previous].content.block.kind.isTableCells {
-      let last = TableCellLayout.cellRanges(document.paragraphs[previous].content.text).last!
+    if previous >= 0, document.paragraphs[previous].content.block.kind.isTableCells,
+      let last = TableCellLayout.cellRanges(document.paragraphs[previous].content.text).last
+    {
       select(
         anchor: TextPosition(paragraph: previous, offset: last.lowerBound),
         head: TextPosition(paragraph: previous, offset: last.upperBound))
@@ -1410,10 +1592,24 @@ extension EditorModel {
     commitMarked()
     let index = caret.paragraph
     let paragraph = document.paragraphs[index]
-    let quote = paragraph.content.block.quote
-    let headerID = paragraph.content.isEmpty ? paragraph.id : document.allocateID()
+    let block = paragraph.content.block
+    guard !block.kind.isTable, !block.kind.isVerbatim,
+      !paragraph.content.isAutomaticFormattingDisabled
+    else { return }
+    let quote = block.quote
+    let isDirectlyAfterSameQuoteTable =
+      index > 0
+      && document.paragraphs[index - 1].content.block.kind.isTable
+      && document.paragraphs[index - 1].content.block.quote == quote
+    let canReuse =
+      block.kind == .paragraph && paragraph.content.isEmpty && !isDirectlyAfterSameQuoteTable
+    let headerID = canReuse ? paragraph.id : document.allocateID()
     let headerText = [UInt16](repeating: TableCellLayout.separator, count: columns - 1)
-    let header = LineContent(text: headerText, block: BlockStyle(kind: .tableHeader, quote: quote))
+    var header = LineContent(text: headerText, block: BlockStyle(kind: .tableHeader, quote: quote))
+    if canReuse {
+      header.hasLeadingBOM = paragraph.content.hasLeadingBOM
+      header.originalLineEnding = paragraph.content.originalLineEnding
+    }
     let delimiter = LineContent(
       block: BlockStyle(
         kind: .tableDelimiter(alignments: [TableAlignment](repeating: .none, count: columns)),
@@ -1423,14 +1619,27 @@ extension EditorModel {
       ParagraphItem(id: document.allocateID(), content: delimiter),
       ParagraphItem(id: rowID, content: emptyRow(columns: columns, quote: quote)),
     ]
+    if index + 1 < document.count {
+      let next = document.paragraphs[index + 1].content
+      let needsTrailingBlank =
+        next.block.quote == quote
+        && (next.block.kind == .tableHeader
+          || next.block.kind.isAttachment
+          || (next.block.kind == .paragraph && !next.isEmpty))
+      if needsTrailingBlank {
+        items.append(
+          ParagraphItem(
+            id: document.allocateID(), content: LineContent(block: BlockStyle(quote: quote))))
+      }
+    }
     var operations: [Operation] = []
-    if paragraph.content.isEmpty {
+    if canReuse {
       operations.append(.setContent(id: headerID, content: header))
     } else {
       items.insert(ParagraphItem(id: headerID, content: header), at: 0)
     }
     operations.append(
-      .insertParagraphs(afterID: paragraph.content.isEmpty ? headerID : paragraph.id, items: items))
+      .insertParagraphs(afterID: canReuse ? headerID : paragraph.id, items: items))
     run(operations, origin: .command, caretAfter: ModelPosition(id: rowID, offset: 0))
   }
 
@@ -1458,11 +1667,11 @@ extension EditorModel {
     guard position.offset == 0 else { return false }
     if content.block.kind == .tableRow, content.text.allSatisfy({ $0 == TableCellLayout.separator })
     {
+      var replacement = LineContent(block: BlockStyle(quote: content.block.quote))
+      replacement.hasLeadingBOM = content.hasLeadingBOM
+      replacement.originalLineEnding = content.originalLineEnding
       run(
-        [
-          .setContent(
-            id: paragraph.id, content: LineContent(block: BlockStyle(quote: content.block.quote)))
-        ],
+        [.setContent(id: paragraph.id, content: replacement)],
         origin: .input, caretAfter: ModelPosition(id: paragraph.id, offset: 0))
       return true
     }
@@ -1802,6 +2011,7 @@ extension EditorModel {
       return true
     }
     let content = document.paragraphs[paragraphIndex].content
+    if content.isAutomaticFormattingDisabled { return false }
     let block = content.block
     let supportsInlineMath =
       !block.kind.isVerbatim && !block.kind.isTable && block.kind != .rule
@@ -1822,6 +2032,27 @@ extension EditorModel {
     var index = 0
     while index <= targetIndex, index < paragraphs.count {
       let content = paragraphs[index].content
+      if content.isAutomaticFormattingDisabled,
+        !(content.block.kind == .paragraph && Self.isMathFenceLine(content.text))
+      {
+        let literalQuote = content.block.quote
+        if content.literalContext == .continuing {
+          index += 1
+          while index < paragraphs.count {
+            let candidate = paragraphs[index].content
+            if candidate.block.quote < literalQuote || candidate.literalContext == .none {
+              break
+            }
+            index += 1
+            if candidate.literalContext == .final {
+              break
+            }
+          }
+        } else {
+          index += 1
+        }
+        continue
+      }
       if content.block.kind == .paragraph, Self.isMathFenceLine(content.text) {
         let quote = content.block.quote
         var closeIndex: Int?

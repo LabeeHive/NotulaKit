@@ -102,6 +102,28 @@ public enum EditorMathEditor {
       let content = paragraph.content
       let block = content.block
 
+      if content.isAutomaticFormattingDisabled,
+        !(block.kind == .paragraph && isMathFenceParagraph(content))
+      {
+        let literalQuote = block.quote
+        if content.literalContext == .continuing {
+          index += 1
+          while index < paragraphs.count {
+            let candidate = paragraphs[index].content
+            if candidate.block.quote < literalQuote || candidate.literalContext == .none {
+              break
+            }
+            index += 1
+            if candidate.literalContext == .final {
+              break
+            }
+          }
+        } else {
+          index += 1
+        }
+        continue
+      }
+
       if block.kind == .paragraph, isMathFenceParagraph(content) {
         let quote = block.quote
         var closeIndex: Int?
@@ -139,6 +161,11 @@ public enum EditorMathEditor {
           index = close + 1
           continue
         }
+      }
+
+      if content.isAutomaticFormattingDisabled {
+        index += 1
+        continue
       }
 
       if block.kind == .paragraph, let single = extractSingleLineDisplayMath(in: content) {
@@ -266,11 +293,12 @@ public enum EditorMathEditor {
       let existingParagraph = paragraphs[openIndex + 1 + offset]
       if existingParagraph.content.string != newLines[offset]
         || existingParagraph.content.block != bodyBlock || !existingParagraph.content.spans.isEmpty
+        || existingParagraph.content.literalContext != .continuing
       {
-        operations.append(
-          .setContent(
-            id: existingParagraph.id,
-            content: LineContent(newLines[offset], block: bodyBlock)))
+        var updated = LineContent(newLines[offset], block: bodyBlock)
+        updated.literalContext = .continuing
+        updated.originalLineEnding = existingParagraph.content.originalLineEnding
+        operations.append(.setContent(id: existingParagraph.id, content: updated))
       }
     }
 
@@ -280,8 +308,9 @@ public enum EditorMathEditor {
       var insertedItems: [ParagraphItem] = []
       for line in newLines[commonCount...] {
         let newID = model.document.allocateID()
-        insertedItems.append(
-          ParagraphItem(id: newID, content: LineContent(line, block: bodyBlock)))
+        var content = LineContent(line, block: bodyBlock)
+        content.literalContext = .continuing
+        insertedItems.append(ParagraphItem(id: newID, content: content))
         lastBodyID = newID
       }
       let anchorID =

@@ -75,6 +75,7 @@ public enum EditorInsertionCoordinator {
     body: (inout [AppliedTransaction]) -> EditorCommandOutcome
   ) -> EditorCommandOutcome {
     let savedHistory = model.history.snapshot()
+    let savedRevision = model.revision
     let savedCaret = model.caret
     let savedAnchor = model.anchor
     let savedOnEdit = model.onEdit
@@ -102,6 +103,7 @@ public enum EditorInsertionCoordinator {
         }
       }
       model.history.restore(savedHistory)
+      model.restoreRevision(savedRevision)
       if let savedAnchor {
         model.select(anchor: savedAnchor, head: savedCaret)
       } else {
@@ -300,9 +302,21 @@ public enum EditorInsertionCoordinator {
         for: anchor, target: position, in: model, appliedTransactions: &appliedTransactions
       )
     else { return .rejected(.invalidRange) }
+    guard let paragraph = model.document.paragraph(withID: position.id) else {
+      return .rejected(.invalidRange)
+    }
+    if let outcome = insertIntoFollowingParagraphIfNeeded(
+      string,
+      styles: nil,
+      paragraph: paragraph,
+      in: model,
+      appliedTransactions: &appliedTransactions
+    ) {
+      return outcome
+    }
     let sanitized =
-      isTableCells(position, in: model)
-      ? string.replacingOccurrences(of: "\t", with: " ") : string
+      paragraph.content.block.kind.isTableCells
+      ? EditorModel.sanitizeForTableCell(string) : string
     let result = Edits.insertPlain(model.document, at: position, sanitized, styles: nil)
     guard !result.operations.isEmpty else { return .rejected(.noChange) }
     guard let applied = model.run(result.operations, origin: .paste, caretAfter: result.caret)
@@ -352,9 +366,21 @@ public enum EditorInsertionCoordinator {
         for: anchor, target: position, in: model, appliedTransactions: &appliedTransactions
       )
     else { return .rejected(.invalidRange) }
-    let sanitized = sanitizeLinkLabel(label, inTable: isTableCells(position, in: model))
-    let units = Array(sanitized.utf16)
+    guard let paragraph = model.document.paragraph(withID: position.id) else {
+      return .rejected(.invalidRange)
+    }
+    let sanitized = sanitizeLinkLabel(label, inTable: paragraph.content.block.kind.isTableCells)
     let styles: Set<InlineStyle> = [.link(url)]
+    if let outcome = insertIntoFollowingParagraphIfNeeded(
+      sanitized,
+      styles: styles,
+      paragraph: paragraph,
+      in: model,
+      appliedTransactions: &appliedTransactions
+    ) {
+      return outcome
+    }
+    let units = Array(sanitized.utf16)
     let insertOp = Operation.replaceText(
       id: position.id, from: position.offset, to: position.offset, insert: units, styles: styles
     )
@@ -362,6 +388,56 @@ public enum EditorInsertionCoordinator {
     guard let applied = model.run([insertOp], origin: .paste, caretAfter: caretAfter) else {
       return .rejected(.invalidRange)
     }
+    appliedTransactions.append(applied)
+    return .applied
+  }
+
+  private static func insertIntoFollowingParagraphIfNeeded(
+    _ string: String,
+    styles: Set<InlineStyle>?,
+    paragraph: Paragraph,
+    in model: EditorModel,
+    appliedTransactions: inout [AppliedTransaction]
+  ) -> EditorCommandOutcome? {
+    let targetQuote: Int
+    if paragraph.content.block.kind.isAlert {
+      if let existingBody = model.existingEmptyAlertBody(after: paragraph) {
+        let bodyPos = ModelPosition(id: existingBody.id, offset: 0)
+        let result = Edits.insertPlain(model.document, at: bodyPos, string, styles: styles)
+        guard !result.operations.isEmpty else { return .rejected(.noChange) }
+        guard let applied = model.run(result.operations, origin: .paste, caretAfter: result.caret)
+        else { return .rejected(.invalidRange) }
+        appliedTransactions.append(applied)
+        return .applied
+      }
+      targetQuote = 1
+    } else if StructureRules.needsFollowingParagraph(paragraph, in: model.document) {
+      targetQuote = paragraph.content.block.quote
+    } else {
+      return nil
+    }
+    let rawLines = string.split(
+      omittingEmptySubsequences: false,
+      whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == "\r\n" }
+    ).map { Array($0.utf16) }
+    var items: [ParagraphItem] = []
+    items.reserveCapacity(rawLines.count)
+    for units in rawLines {
+      let spans =
+        styles.flatMap { set in
+          units.isEmpty ? nil : set.map { InlineSpan(0..<units.count, $0) }
+        } ?? []
+      let content = LineContent(text: units, spans: spans, block: BlockStyle(quote: targetQuote))
+      items.append(ParagraphItem(id: model.document.allocateID(), content: content))
+    }
+    guard let last = items.last else { return .rejected(.noChange) }
+    let caretAfter = ModelPosition(id: last.id, offset: last.content.length)
+    guard
+      let applied = model.run(
+        [.insertParagraphs(afterID: paragraph.id, items: items)],
+        origin: .paste,
+        caretAfter: caretAfter)
+    else { return .rejected(.invalidRange) }
     appliedTransactions.append(applied)
     return .applied
   }
@@ -416,7 +492,8 @@ public enum EditorInsertionCoordinator {
     let content = paragraph.content
     return
       !(anchor.isInCodeContext || content.block.kind.isVerbatim
-      || content.isAutomaticFormattingDisabled || content.block.kind.isTable)
+      || content.isAutomaticFormattingDisabled || content.block.kind.isTable
+      || content.block.kind.isAlert)
   }
 
   private static func insertAttachments(
@@ -451,26 +528,44 @@ public enum EditorInsertionCoordinator {
       return .rejected(.invalidRange)
     }
     let content = paragraph.content
+    let quote = content.block.quote
+    if quote > 0 {
+      attachmentLines = attachmentLines.map { attachment in
+        attachment.withBlock(BlockStyle(kind: attachment.block.kind, quote: quote))
+      }
+    }
     var operations: [Operation] = []
     let lastCaret: ModelPosition
 
-    if content.isEmpty && content.block == .paragraph {
-      operations.append(.setContent(id: paragraph.id, content: attachmentLines[0]))
+    if content.isEmpty && content.block == BlockStyle(quote: quote) {
+      var firstAttachment = attachmentLines[0]
+      firstAttachment.hasLeadingBOM = content.hasLeadingBOM
+      if attachmentLines.count == 1 {
+        firstAttachment.originalLineEnding = content.originalLineEnding
+      }
+      operations.append(.setContent(id: paragraph.id, content: firstAttachment))
       if attachmentLines.count > 1 {
-        let extra = attachmentLines.dropFirst().map {
+        var extra = attachmentLines.dropFirst().map {
           ParagraphItem(id: model.document.allocateID(), content: $0)
         }
+        extra[extra.count - 1].content.originalLineEnding = content.originalLineEnding
         operations.append(.insertParagraphs(afterID: paragraph.id, items: extra))
         let last = extra[extra.count - 1]
         lastCaret = ModelPosition(id: last.id, offset: last.content.length)
       } else {
-        lastCaret = ModelPosition(id: paragraph.id, offset: attachmentLines[0].length)
+        lastCaret = ModelPosition(id: paragraph.id, offset: firstAttachment.length)
       }
     } else if position.offset == 0 {
       let index = model.document.indexOf(paragraph.id)
       let afterID = index > 0 ? model.document.paragraphs[index - 1].id : nil
-      let items = attachmentLines.map {
+      var items = attachmentLines.map {
         ParagraphItem(id: model.document.allocateID(), content: $0)
+      }
+      if index == 0, content.hasLeadingBOM {
+        items[0].content.hasLeadingBOM = true
+        var updatedExisting = content
+        updatedExisting.hasLeadingBOM = false
+        operations.append(.setContent(id: paragraph.id, content: updatedExisting))
       }
       operations.append(.insertParagraphs(afterID: afterID, items: items))
       let last = items[items.count - 1]
@@ -518,12 +613,11 @@ public enum EditorInsertionCoordinator {
     var attachmentSources: [String] = []
     var isAllAttachments = true
     for item in flattened {
-      if case .attachment(let source) = item {
-        attachmentSources.append(source)
-      } else {
+      guard case .attachment(let source) = item else {
         isAllAttachments = false
         break
       }
+      attachmentSources.append(source)
     }
     if isAllAttachments {
       return insertAttachments(

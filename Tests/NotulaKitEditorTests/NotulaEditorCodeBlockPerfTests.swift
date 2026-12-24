@@ -82,7 +82,7 @@ private final class StubCodeBlockEditorHost: EditorHostProtocol {
 
 @MainActor
 struct NotulaEditorCodeBlockPerfTests {
-  private static let docID = UUID(uuidString: "00000000-0000-0000-0000-000000000902")!
+  private static let docID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x09, 0x02))
 
   @Test func codeBlocksSummary_CaretParagraphIDPointVisibleAndAll_MatchesFullInfoAndBody() throws {
     // Arrange

@@ -111,43 +111,42 @@ public enum MathTeXParser {
         skipWhitespace()
         guard index < characters.count else { break scriptLoop }
         let ch = characters[index]
-        if ch == "^" || ch == "_" {
-          let operatorIndex = index
-          let operatorText = String(ch)
-          index += 1
-          let value: MathNode
-          if isMissingScriptArgument() {
-            errors.append(
-              MathSyntaxError(
-                kind: .missingScriptArgument(operator: operatorText),
-                range: utf16Range(operatorIndex..<(operatorIndex + 1))))
-            value = .sequence([])
-          } else {
-            value = parseArgument(depth: min(currentDepth + 1, MathTeXParser.maxDepth))
-          }
-          if ch == "^" {
-            if superscript == nil {
-              superscript = value
-            } else if currentDepth + 1 < MathTeXParser.maxDepth {
-              currentBase = .script(
-                base: currentBase, superscript: superscript, subscript: subscriptNode)
-              currentDepth += 1
-              superscript = value
-              subscriptNode = nil
-            }
-          } else {
-            if subscriptNode == nil {
-              subscriptNode = value
-            } else if currentDepth + 1 < MathTeXParser.maxDepth {
-              currentBase = .script(
-                base: currentBase, superscript: superscript, subscript: subscriptNode)
-              currentDepth += 1
-              superscript = nil
-              subscriptNode = value
-            }
+        guard ch == "^" || ch == "_" else {
+          break scriptLoop
+        }
+        let operatorIndex = index
+        let operatorText = String(ch)
+        index += 1
+        let value: MathNode
+        if isMissingScriptArgument() {
+          errors.append(
+            MathSyntaxError(
+              kind: .missingScriptArgument(operator: operatorText),
+              range: utf16Range(operatorIndex..<(operatorIndex + 1))))
+          value = .sequence([])
+        } else {
+          value = parseArgument(depth: min(currentDepth + 1, MathTeXParser.maxDepth))
+        }
+        if ch == "^" {
+          if superscript == nil {
+            superscript = value
+          } else if currentDepth + 1 < MathTeXParser.maxDepth {
+            currentBase = .script(
+              base: currentBase, superscript: superscript, subscript: subscriptNode)
+            currentDepth += 1
+            superscript = value
+            subscriptNode = nil
           }
         } else {
-          break scriptLoop
+          if subscriptNode == nil {
+            subscriptNode = value
+          } else if currentDepth + 1 < MathTeXParser.maxDepth {
+            currentBase = .script(
+              base: currentBase, superscript: superscript, subscript: subscriptNode)
+            currentDepth += 1
+            superscript = nil
+            subscriptNode = value
+          }
         }
       }
       return .script(base: currentBase, superscript: superscript, subscript: subscriptNode)

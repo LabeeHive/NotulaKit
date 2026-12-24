@@ -26,6 +26,13 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
   private var codeHighlighter: (any CodeHighlighterProtocol)?
   private var mathRenderer: (any MathRendererProtocol)?
   private var theme: NoteTheme?
+  private var localization: EditorLocalization = .default
+  private var inputTraits: EditorInputTraits = .default
+  private var exportStrategy: EditorExportStrategy = .immediate
+  private var tableOverflowMode: TableOverflowMode = .wrap
+  private var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
+  private var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible
+  private var metricsHandler: ((EditMetrics) -> Void)?
   private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
   private var linkActivateHandler: ((LinkActivation) -> Bool)?
   private var footnoteActivateHandler: ((FootnoteActivation) -> Bool)?
@@ -72,6 +79,48 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
   package func noteTheme(_ theme: NoteTheme?) -> Self {
     var copy = self
     copy.theme = theme
+    return copy
+  }
+
+  package func editorLocalization(_ localization: EditorLocalization) -> Self {
+    var copy = self
+    copy.localization = localization
+    return copy
+  }
+
+  package func inputTraits(_ traits: EditorInputTraits) -> Self {
+    var copy = self
+    copy.inputTraits = traits
+    return copy
+  }
+
+  package func exportStrategy(_ strategy: EditorExportStrategy) -> Self {
+    var copy = self
+    copy.exportStrategy = strategy
+    return copy
+  }
+
+  package func tableOverflowMode(_ mode: TableOverflowMode) -> Self {
+    var copy = self
+    copy.tableOverflowMode = mode
+    return copy
+  }
+
+  package func headingFoldControlVisibility(_ visibility: HeadingFoldControlVisibility) -> Self {
+    var copy = self
+    copy.headingFoldControlVisibility = visibility
+    return copy
+  }
+
+  package func codeFenceDisplayMode(_ mode: CodeFenceDisplayMode) -> Self {
+    var copy = self
+    copy.codeFenceDisplayMode = mode
+    return copy
+  }
+
+  package func onMetrics(_ handler: ((EditMetrics) -> Void)?) -> Self {
+    var copy = self
+    copy.metricsHandler = handler
     return copy
   }
 
@@ -135,7 +184,6 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
 
   package func makeNSView(context: Context) -> NSScrollView {
     let editor = NoteTextView(markdown: markdown, attachmentAdapters: attachmentAdapters)
-    editor.isExportingImmediately = true
     if let documentID {
       editor.bridgeDocumentID = documentID
     }
@@ -169,9 +217,16 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
     if let editor = scrollView.documentView as? NoteTextView {
       coordinator.onViewDetach?(editor)
       editor.onBridgeStateChange = nil
+      editor.onBridgeMetrics = nil
+      editor.stopWritingToolsIfActive()
+      editor.cancelTableInteractions()
       editor.onBeforePaste = nil
+      editor.onBeforeRichPaste = nil
+      editor.onDropItems = nil
+      editor.dropIndicatorPosition = nil
       editor.onInterceptKey = nil
       editor.onChange = nil
+      editor.onMetrics = nil
       editor.onAttachmentActivate = nil
       editor.onLinkActivate = nil
       editor.onFootnoteActivate = nil
@@ -190,6 +245,13 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
     editor.codeHighlighter = codeHighlighter
     editor.mathRenderer = mathRenderer
     editor.customTheme = theme
+    editor.localization = localization
+    editor.inputTraits = inputTraits
+    editor.exportStrategy = exportStrategy
+    editor.tableOverflowMode = tableOverflowMode
+    editor.headingFoldControlVisibility = headingFoldControlVisibility
+    editor.codeFenceDisplayMode = codeFenceDisplayMode
+    editor.onMetrics = metricsHandler
     editor.onAttachmentActivate = attachmentActivateHandler
     editor.onLinkActivate = linkActivateHandler
     editor.onFootnoteActivate = footnoteActivateHandler

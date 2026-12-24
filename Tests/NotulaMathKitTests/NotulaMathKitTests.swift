@@ -363,7 +363,7 @@ struct NotulaMathKitTests {
       "token: \(token), small: \(smallElapsed), large: \(largeElapsed)")
   }
 
-  @Test func measure_DisplayStyle_IsLargerThanInline() {
+  @Test func measure_DisplayStyle_IsLargerThanInline() throws {
     // Arrange
     let renderer = NotulaMathRenderer()
     let inlineRequest = MathRenderRequest(
@@ -376,15 +376,13 @@ struct NotulaMathKitTests {
     let displayMetrics = renderer.measure(displayRequest)
 
     // Assert
-    #expect(inlineMetrics != nil)
-    #expect(displayMetrics != nil)
-    if let inline = inlineMetrics, let display = displayMetrics {
-      #expect(display.width > inline.width)
-      #expect((display.ascent + display.descent) > (inline.ascent + inline.descent))
-    }
+    let inline = try #require(inlineMetrics)
+    let display = try #require(displayMetrics)
+    #expect(display.width > inline.width)
+    #expect((display.ascent + display.descent) > (inline.ascent + inline.descent))
   }
 
-  @Test func measure_Fraction_IsTallerThanSingleSymbol() {
+  @Test func measure_Fraction_IsTallerThanSingleSymbol() throws {
     // Arrange
     let renderer = NotulaMathRenderer()
     let symbolRequest = MathRenderRequest(
@@ -397,14 +395,12 @@ struct NotulaMathKitTests {
     let fractionMetrics = renderer.measure(fractionRequest)
 
     // Assert
-    #expect(symbolMetrics != nil)
-    #expect(fractionMetrics != nil)
-    if let symbol = symbolMetrics, let fraction = fractionMetrics {
-      let symbolHeight = symbol.ascent + symbol.descent
-      let fractionHeight = fraction.ascent + fraction.descent
-      #expect(fractionHeight > symbolHeight)
-      #expect(fraction.width > symbol.width)
-    }
+    let symbol = try #require(symbolMetrics)
+    let fraction = try #require(fractionMetrics)
+    let symbolHeight = symbol.ascent + symbol.descent
+    let fractionHeight = fraction.ascent + fraction.descent
+    #expect(fractionHeight > symbolHeight)
+    #expect(fraction.width > symbol.width)
   }
 
   @Test func measure_CacheEviction_ContinuesWorkingBeyondCapacity() {

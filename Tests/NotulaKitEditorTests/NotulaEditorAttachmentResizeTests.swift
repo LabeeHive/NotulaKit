@@ -130,7 +130,7 @@ private final class StubMediaKindAttachmentProvider: AttachmentProviderProtocol 
 
 @MainActor
 struct NotulaEditorAttachmentResizeTests {
-  private static let documentID = UUID(uuidString: "00000000-0000-0000-0000-000000000601")!
+  private static let documentID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x06, 0x01))
 
   @Test func session_CurrentAttachmentAndAttachmentAt_ReturnsCommittedInfoAndIgnoresPreview() {
     // Arrange
@@ -307,7 +307,8 @@ struct NotulaEditorAttachmentResizeTests {
       #expect(exportedAfterCommit == "見出し追記さらに\n![[photo.png|240]]")
     }
 
-    @Test func appKitHost_DragResizeHandle_PreviewsLiveCommitsInSingleUndoAndRestoresOnUndo() {
+    @Test func appKitHost_DragResizeHandle_PreviewsLiveCommitsInSingleUndoAndRestoresOnUndo() throws
+    {
       // Arrange
       let adapters: [any AttachmentSyntaxAdapterProtocol] = [ObsidianAttachmentSyntaxAdapter()]
       let source = "本文\n![[photo.png|160]]"
@@ -317,27 +318,21 @@ struct NotulaEditorAttachmentResizeTests {
       session.attachView(textView)
       textView.model.setCaret(TextPosition(paragraph: 0, offset: 0))
       let initialCaret = textView.model.caret
-      let handleRect = textView.layout.attachmentResizeHandleRect(forParagraph: 1)
+      let handleRect = try #require(textView.layout.attachmentResizeHandleRect(forParagraph: 1))
       let initialHeight = textView.layout.layout(1).height
 
       // Act
-      let startPoint = handleRect.map { CGPoint(x: $0.midX, y: $0.midY) }
-      let draggedPoint = startPoint.map { CGPoint(x: $0.x + 60, y: $0.y) }
-      if let startPoint {
-        sendMouseEvent(.leftMouseDown, at: startPoint, in: textView, window: window)
-      }
+      let startPoint = CGPoint(x: handleRect.midX, y: handleRect.midY)
+      let draggedPoint = CGPoint(x: startPoint.x + 60, y: startPoint.y)
+      sendMouseEvent(.leftMouseDown, at: startPoint, in: textView, window: window)
       let caretAfterMouseDown = textView.model.caret
-      if let draggedPoint {
-        sendMouseEvent(.leftMouseDragged, at: draggedPoint, in: textView, window: window)
-      }
+      sendMouseEvent(.leftMouseDragged, at: draggedPoint, in: textView, window: window)
       let hasPreviewDuringDrag = session.attachments.hasActivePreview
       let canUndoDuringDrag = textView.model.history.canUndo
       let heightDuringDrag = textView.layout.layout(1).height
       let exportedDuringDrag = textView.lastExported
 
-      if let draggedPoint {
-        sendMouseEvent(.leftMouseUp, at: draggedPoint, in: textView, window: window)
-      }
+      sendMouseEvent(.leftMouseUp, at: draggedPoint, in: textView, window: window)
       let hasPreviewAfterMouseUp = session.attachments.hasActivePreview
       let historyDepthAfterCommit = textView.model.history.depth
       session.flushExport()
@@ -348,7 +343,6 @@ struct NotulaEditorAttachmentResizeTests {
       let exportedAfterUndo = textView.lastExported
 
       // Assert
-      #expect(handleRect != nil)
       #expect(caretAfterMouseDown == initialCaret)
       #expect(hasPreviewDuringDrag)
       #expect(!canUndoDuringDrag)
@@ -361,7 +355,7 @@ struct NotulaEditorAttachmentResizeTests {
       #expect(exportedAfterUndo == source)
     }
 
-    @Test func appKitHost_CancelDragReadOnlyAndNonImage_GuardsAndRestoresCleanly() {
+    @Test func appKitHost_CancelDragReadOnlyAndNonImage_GuardsAndRestoresCleanly() throws {
       // Arrange
       let adapters: [any AttachmentSyntaxAdapterProtocol] = [ObsidianAttachmentSyntaxAdapter()]
       let source = "本文\n![[photo.png|160]]\n![[paper.pdf]]"
@@ -374,51 +368,41 @@ struct NotulaEditorAttachmentResizeTests {
       textView.attachmentProvider = provider
       let session = NotulaEditorSession(documentID: Self.documentID)
       session.attachView(textView)
-      let imageHandle = textView.layout.attachmentResizeHandleRect(forParagraph: 1)
+      let imageHandle = try #require(textView.layout.attachmentResizeHandleRect(forParagraph: 1))
       let pdfHandle = textView.layout.attachmentResizeHandleRect(forParagraph: 2)
+      let start = CGPoint(x: imageHandle.midX, y: imageHandle.midY)
+      let dragged = CGPoint(x: start.x + 80, y: start.y)
 
       // Act
-      if let imageHandle {
-        let start = CGPoint(x: imageHandle.midX, y: imageHandle.midY)
-        let dragged = CGPoint(x: start.x + 80, y: start.y)
-        sendMouseEvent(.leftMouseDown, at: start, in: textView, window: window)
-        sendMouseEvent(.leftMouseDragged, at: dragged, in: textView, window: window)
-      }
+      sendMouseEvent(.leftMouseDown, at: start, in: textView, window: window)
+      sendMouseEvent(.leftMouseDragged, at: dragged, in: textView, window: window)
       let hadPreviewBeforeEscape = session.attachments.hasActivePreview
-      if let escapeEvent = NSEvent.keyEvent(
-        with: .keyDown,
-        location: .zero,
-        modifierFlags: [],
-        timestamp: 0,
-        windowNumber: window.windowNumber,
-        context: nil,
-        characters: "\u{1B}",
-        charactersIgnoringModifiers: "\u{1B}",
-        isARepeat: false,
-        keyCode: 53)
-      {
-        textView.keyDown(with: escapeEvent)
-      }
+      let escapeEvent = try #require(
+        NSEvent.keyEvent(
+          with: .keyDown,
+          location: .zero,
+          modifierFlags: [],
+          timestamp: 0,
+          windowNumber: window.windowNumber,
+          context: nil,
+          characters: "\u{1B}",
+          charactersIgnoringModifiers: "\u{1B}",
+          isARepeat: false,
+          keyCode: 53)
+      )
+      textView.keyDown(with: escapeEvent)
       let hasPreviewAfterEscape = session.attachments.hasActivePreview
       let canUndoAfterEscape = textView.model.history.canUndo
 
-      if let imageHandle {
-        let start = CGPoint(x: imageHandle.midX, y: imageHandle.midY)
-        let dragged = CGPoint(x: start.x + 80, y: start.y)
-        sendMouseEvent(.leftMouseDown, at: start, in: textView, window: window)
-        sendMouseEvent(.leftMouseDragged, at: dragged, in: textView, window: window)
-      }
+      sendMouseEvent(.leftMouseDown, at: start, in: textView, window: window)
+      sendMouseEvent(.leftMouseDragged, at: dragged, in: textView, window: window)
       textView.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
       let hasPreviewAfterCancelOp = session.attachments.hasActivePreview
 
       textView.isReadOnly = true
-      if let imageHandle {
-        let start = CGPoint(x: imageHandle.midX, y: imageHandle.midY)
-        let dragged = CGPoint(x: start.x + 80, y: start.y)
-        sendMouseEvent(.leftMouseDown, at: start, in: textView, window: window)
-        sendMouseEvent(.leftMouseDragged, at: dragged, in: textView, window: window)
-        sendMouseEvent(.leftMouseUp, at: dragged, in: textView, window: window)
-      }
+      sendMouseEvent(.leftMouseDown, at: start, in: textView, window: window)
+      sendMouseEvent(.leftMouseDragged, at: dragged, in: textView, window: window)
+      sendMouseEvent(.leftMouseUp, at: dragged, in: textView, window: window)
       let hasPreviewInReadOnly = session.attachments.hasActivePreview
       let imageID = textView.model.document.paragraphs[1].id
       let readOnlyPreview = session.attachments.previewSize(
@@ -426,17 +410,12 @@ struct NotulaEditorAttachmentResizeTests {
       let readOnlyClear = session.attachments.clearSize(paragraph: 1)
 
       textView.isReadOnly = false
-      if let imageHandle {
-        let start = CGPoint(x: imageHandle.midX, y: imageHandle.midY)
-        let dragged = CGPoint(x: start.x + 80, y: start.y)
-        sendMouseEvent(.leftMouseDown, at: start, in: textView, window: window)
-        sendMouseEvent(.leftMouseDragged, at: dragged, in: textView, window: window)
-      }
+      sendMouseEvent(.leftMouseDown, at: start, in: textView, window: window)
+      sendMouseEvent(.leftMouseDragged, at: dragged, in: textView, window: window)
       textView.load(markdown: "新しい文書")
       let hasPreviewAfterLoad = session.attachments.hasActivePreview
 
       // Assert
-      #expect(imageHandle != nil)
       #expect(pdfHandle == nil)
       #expect(hadPreviewBeforeEscape)
       #expect(!hasPreviewAfterEscape)

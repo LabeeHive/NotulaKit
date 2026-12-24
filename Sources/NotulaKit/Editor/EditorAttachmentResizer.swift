@@ -324,10 +324,13 @@ public final class EditorAttachmentResizer {
     baseContent: LineContent,
     in model: EditorModel
   ) -> EditorCommandOutcome {
-    let units = Array(text.utf16)
+    let sanitizedText = sanitizeSingleLine(text)
+    let units = Array(sanitizedText.utf16)
     let spans: [InlineSpan]
     if let linkURL {
-      spans = [InlineSpan(0..<units.count, .link(linkURL))]
+      let sanitizedURL = sanitizeSingleLine(linkURL)
+      guard !sanitizedURL.isEmpty else { return .rejected(.invalidRange) }
+      spans = [InlineSpan(0..<units.count, .link(sanitizedURL))]
     } else {
       spans = []
     }
@@ -344,6 +347,13 @@ public final class EditorAttachmentResizer {
       return .rejected(.invalidRange)
     }
     return .applied
+  }
+
+  private static func sanitizeSingleLine(_ string: String) -> String {
+    string
+      .replacingOccurrences(of: "\r\n", with: " ")
+      .replacingOccurrences(of: "\r", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
   }
 
   private func applyUpdateMetadata(

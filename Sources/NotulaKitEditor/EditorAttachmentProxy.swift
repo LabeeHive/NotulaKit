@@ -40,7 +40,10 @@ public struct EditorAttachmentProxy {
     guard let host = session.activeHost(), let model = host.model, let layout = host.layout else {
       return .rejected(.detached)
     }
-    if !host.isReadOnly, model.marked == nil {
+    if model.marked != nil {
+      return .rejected(.composing)
+    }
+    if !host.isReadOnly {
       host.flushExport()
     }
     let outcome = session.currentAttachmentResizer().previewSize(

@@ -83,7 +83,7 @@ struct NoteView: View {
 
 ## Development
 
-[mise](https://mise.jdx.dev) provides [caim](https://github.com/tang3cko/Caim) and [regula](https://github.com/corrupt952/regula) at the versions pinned in [`mise.toml`](mise.toml); run `mise install` once in the checkout.
+[mise](https://mise.jdx.dev) provides [caim](https://github.com/tang3cko/Caim) and [regula](https://github.com/corrupt952/regula) at the versions pinned in [`mise.toml`](mise.toml); run `mise install` once in the checkout. `.labee/` is a submodule of `LabeeHive/standards` with only `regula/` checked out (a non-cone sparse checkout of `/regula/`); [`regula.toml`](regula.toml) inherits `.labee/regula/base.toml` from it.
 
 ```sh
 caim list    # every task
