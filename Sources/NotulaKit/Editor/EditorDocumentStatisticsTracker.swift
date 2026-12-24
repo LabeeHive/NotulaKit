@@ -2,6 +2,7 @@ public final class EditorDocumentStatisticsTracker {
   // MARK: - Nested types
 
   private struct ParagraphMetrics {
+    weak var paragraph: Paragraph?
     let version: Int
     let characterCount: Int
     let utf16Count: Int
@@ -99,7 +100,10 @@ public final class EditorDocumentStatisticsTracker {
       var nonEmpty = 0
       for paragraph in paragraphs {
         let metrics: ParagraphMetrics
-        if let cached = metricsByParagraphID[paragraph.id], cached.version == paragraph.version {
+        if let cached = metricsByParagraphID[paragraph.id],
+          cached.paragraph === paragraph,
+          cached.version == paragraph.version
+        {
           metrics = cached
         } else {
           metrics = computeMetrics(for: paragraph)
@@ -123,7 +127,7 @@ public final class EditorDocumentStatisticsTracker {
       for position in 0..<paragraphs.count {
         let paragraph = paragraphs[position]
         let previous = orderedMetrics[position]
-        if previous.version == paragraph.version {
+        if previous.paragraph === paragraph, previous.version == paragraph.version {
           continue
         }
         let updated = computeMetrics(for: paragraph)
@@ -143,6 +147,7 @@ public final class EditorDocumentStatisticsTracker {
   private func computeMetrics(for paragraph: Paragraph) -> ParagraphMetrics {
     let measured = Self.measure(units: paragraph.content.text[...])
     return ParagraphMetrics(
+      paragraph: paragraph,
       version: paragraph.version,
       characterCount: measured.characterCount,
       utf16Count: measured.utf16Count,
@@ -199,6 +204,7 @@ public final class EditorDocumentStatisticsTracker {
     let scalars = text.unicodeScalars
     var count = 0
     var isInLatinWord = false
+    var isInHangulSyllable = false
     var index = scalars.startIndex
 
     while index < scalars.endIndex {
@@ -208,10 +214,29 @@ public final class EditorDocumentStatisticsTracker {
           count += 1
           isInLatinWord = false
         }
+        isInHangulSyllable = false
         count += 1
-      } else if isLatinWordScalar(scalar) {
+      } else if isHangulLeadingJamo(scalar) {
+        if isInLatinWord {
+          count += 1
+          isInLatinWord = false
+        }
+        isInHangulSyllable = true
+        count += 1
+      } else if isInHangulSyllable, isHangulTrailingOrVowelJamo(scalar) {
+        index = scalars.index(after: index)
+        continue
+      } else if isHalfwidthKanaVoiceMark(scalar) {
+        if isInLatinWord {
+          count += 1
+          isInLatinWord = false
+        }
+        isInHangulSyllable = false
+      } else if isLatinWordScalar(scalar) || (isInLatinWord && isCombiningMark(scalar)) {
+        isInHangulSyllable = false
         isInLatinWord = true
       } else if isInLatinWord, isWordInternalPunctuation(scalar) {
+        isInHangulSyllable = false
         let next = scalars.index(after: index)
         if next < scalars.endIndex, isLatinWordScalar(scalars[next]) {
           index = next
@@ -219,9 +244,12 @@ public final class EditorDocumentStatisticsTracker {
         }
         count += 1
         isInLatinWord = false
-      } else if isInLatinWord {
-        count += 1
-        isInLatinWord = false
+      } else {
+        isInHangulSyllable = false
+        if isInLatinWord {
+          count += 1
+          isInLatinWord = false
+        }
       }
       index = scalars.index(after: index)
     }
@@ -234,19 +262,44 @@ public final class EditorDocumentStatisticsTracker {
 
   private static func isCJKWordScalar(_ scalar: Unicode.Scalar) -> Bool {
     switch scalar.value {
-    case 0x3041...0x3096,
+    case 0x3005,
+      0x3041...0x3096,
+      0x309D...0x309E,
       0x30A1...0x30FA,
-      0x30FC,
+      0x30FC...0x30FE,
       0x3400...0x4DBF,
       0x4E00...0x9FFF,
       0xAC00...0xD7A3,
       0xF900...0xFAFF,
-      0xFF66...0xFF9F,
-      0x20000...0x2FA1F:
+      0xFF66...0xFF9D,
+      0x20000...0x2FA1F,
+      0x30000...0x323AF:
       return true
     default:
       return false
     }
+  }
+
+  private static func isHangulLeadingJamo(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x1100...0x115F, 0xA960...0xA97C:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isHangulTrailingOrVowelJamo(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x1160...0x11FF, 0xD7B0...0xD7FF:
+      return true
+    default:
+      return false
+    }
+  }
+
+  private static func isHalfwidthKanaVoiceMark(_ scalar: Unicode.Scalar) -> Bool {
+    scalar.value == 0xFF9E || scalar.value == 0xFF9F
   }
 
   private static func isLatinWordScalar(_ scalar: Unicode.Scalar) -> Bool {
@@ -257,6 +310,15 @@ public final class EditorDocumentStatisticsTracker {
         || (value >= 0x30 && value <= 0x39)
     }
     return scalar.properties.isAlphabetic || scalar.properties.numericType != nil
+  }
+
+  private static func isCombiningMark(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.properties.generalCategory {
+    case .nonspacingMark, .spacingMark, .enclosingMark:
+      return true
+    default:
+      return false
+    }
   }
 
   private static func isWordInternalPunctuation(_ scalar: Unicode.Scalar) -> Bool {
