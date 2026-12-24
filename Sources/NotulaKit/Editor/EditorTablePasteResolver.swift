@@ -10,7 +10,8 @@ public enum EditorTablePasteResolver {
     plainText: String?,
     htmlLines: [LineContent],
     isInsideTable: Bool,
-    pastePosition: TextPosition?
+    pastePosition: TextPosition?,
+    tabularPasteMode: EditorTabularPasteMode = .automatic
   ) -> EditorTablePasteResolution {
     if hasValidFragment, let fragmentData {
       return .insertFragment(fragmentData)
@@ -25,22 +26,30 @@ public enum EditorTablePasteResolver {
       && (!hasPlainText || HTMLDecoder.hasRichFormatting(htmlLines))
 
     if isInsideTable {
-      if let plainText, !plainText.isEmpty,
-        let parsed = EditorTabularTextParser.parse(plainText, insideTable: true)
-      {
-        return .pasteTableRows(parsed.rows, at: pastePosition, hasHeaderRow: false)
-      }
-      if let htmlRows = extractSingleTableRows(from: htmlLines) {
-        return .pasteTableRows(htmlRows, at: pastePosition, hasHeaderRow: false)
-      }
-      if let effectiveMarkdown, EditorTabularTextParser.isMarkdownPipeTable(effectiveMarkdown),
-        let plainText, !plainText.isEmpty,
-        let tsvRows = trimmedDelimitedRows(from: plainText)
-      {
-        return .pasteTableRows(tsvRows, at: pastePosition, hasHeaderRow: false)
+      if tabularPasteMode != .disabled {
+        if let plainText, !plainText.isEmpty,
+          let parsed = EditorTabularTextParser.parse(plainText, insideTable: true)
+        {
+          return .pasteTableRows(parsed.rows, at: pastePosition, hasHeaderRow: false)
+        }
+        if let htmlRows = extractSingleTableRows(from: htmlLines) {
+          return .pasteTableRows(htmlRows, at: pastePosition, hasHeaderRow: false)
+        }
+        if let effectiveMarkdown, EditorTabularTextParser.isMarkdownPipeTable(effectiveMarkdown),
+          let plainText, !plainText.isEmpty,
+          let tsvRows = trimmedDelimitedRows(from: plainText)
+        {
+          return .pasteTableRows(tsvRows, at: pastePosition, hasHeaderRow: false)
+        }
       }
       if shouldPasteHTML {
         return .insertDecodedLines(htmlLines)
+      }
+      if tabularPasteMode == .disabled,
+        let effectiveMarkdown, EditorTabularTextParser.isMarkdownPipeTable(effectiveMarkdown),
+        let plainText, !plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      {
+        return .insertText(plainText)
       }
       if let text, !text.isEmpty {
         return .insertText(text)
@@ -52,8 +61,14 @@ public enum EditorTablePasteResolver {
       return .insertDecodedLines(htmlLines)
     }
 
+    if let effectiveMarkdown {
+      return .insertText(effectiveMarkdown)
+    }
+
     if let text, !text.isEmpty {
-      if let parsed = EditorTabularTextParser.parse(text, insideTable: false) {
+      if tabularPasteMode == .automatic,
+        let parsed = EditorTabularTextParser.parse(text, insideTable: false)
+      {
         return .pasteTableRows(parsed.rows, at: nil, hasHeaderRow: true)
       }
       return .insertText(text)

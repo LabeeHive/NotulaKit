@@ -24,6 +24,12 @@ public enum EditorTabularTextParser {
     }
 
     if hasTab {
+      if hasUnquotedTab(in: text) {
+        return parseTSV(text, insideTable: insideTable)
+      }
+      if text.contains(","), let csv = parseCSV(text, insideTable: insideTable) {
+        return csv
+      }
       return parseTSV(text, insideTable: insideTable)
     }
 
@@ -53,6 +59,7 @@ public enum EditorTabularTextParser {
     guard !records.isEmpty else { return nil }
 
     let rows = records.map(\.fields)
+    guard hasNonEmptyCell(in: rows) else { return nil }
     let maxColumns = rows.map(\.count).max() ?? 0
     if insideTable {
       let isValidInsideTable =
@@ -66,6 +73,9 @@ public enum EditorTabularTextParser {
 
     let multiColumnRowCount = rows.filter { $0.count >= 2 }.count
     guard rows.count >= 2, maxColumns >= 2, multiColumnRowCount >= 2 else {
+      return nil
+    }
+    if looksLikeNonTabularTSV(records: records, maxColumns: maxColumns) {
       return nil
     }
     return EditorParsedTabularText(
@@ -83,11 +93,18 @@ public enum EditorTabularTextParser {
     guard !records.isEmpty else { return nil }
 
     let rows = records.map(\.fields)
+    guard hasNonEmptyCell(in: rows) else { return nil }
     let maxColumns = rows.map(\.count).max() ?? 0
     guard maxColumns >= 2 else { return nil }
 
     let isUniform = rows.allSatisfy { $0.count == maxColumns }
     if rows.count >= 2 && isUniform {
+      if !insideTable, looksLikeNonTabularCSV(records: records, maxColumns: maxColumns) {
+        return nil
+      }
+      if insideTable, isThousandsGroupedNumberColumn(records) {
+        return nil
+      }
       return EditorParsedTabularText(
         format: .csv,
         rows: padToRectangle(rows, columnCount: maxColumns)
@@ -296,6 +313,283 @@ public enum EditorTabularTextParser {
 
   private static func hasNonWhitespaceScalar(_ text: String) -> Bool {
     text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+  }
+
+  private static func hasNonEmptyCell(in rows: [[String]]) -> Bool {
+    rows.contains { row in
+      row.contains { hasNonWhitespaceScalar($0) }
+    }
+  }
+
+  private static func looksLikeNonTabularTSV(records: [ParsedRecord], maxColumns: Int) -> Bool {
+    guard hasAtLeastTwoPopulatedColumns(in: records, columnCount: maxColumns) else {
+      return true
+    }
+    let multiColumnRecords = records.filter { $0.fields.count >= 2 }
+    if multiColumnRecords.allSatisfy({ !hasNonWhitespaceScalar($0.fields[0]) }) {
+      return true
+    }
+    let populatedMultiCellRows = records.filter { record in
+      record.fields.filter(hasNonWhitespaceScalar).count >= 2
+    }.count
+    if populatedMultiCellRows == 0 {
+      return true
+    }
+    if populatedMultiCellRows < 2,
+      multiColumnRecords.contains(where: { !hasNonWhitespaceScalar($0.fields[0]) })
+    {
+      return true
+    }
+
+    if let firstMultiColumn = multiColumnRecords.first,
+      isUnquotedMarkdownOrBulletTSVRow(firstMultiColumn)
+    {
+      let markerRowCount = multiColumnRecords.filter(isUnquotedMarkdownOrBulletTSVRow).count
+      if maxColumns == 2, markerRowCount >= 2 {
+        return true
+      }
+      if maxColumns >= 3, markerRowCount == multiColumnRecords.count {
+        return true
+      }
+    }
+    return false
+  }
+
+  private static func isUnquotedMarkdownOrBulletTSVRow(_ record: ParsedRecord) -> Bool {
+    guard let firstField = record.fields.first, !(record.quotedFieldFlags.first ?? false) else {
+      return false
+    }
+    return startsWithMarkdownBlockPrefix(firstField) || isBareMarkdownOrBulletMarker(firstField)
+  }
+
+  private static func looksLikeNonTabularCSV(records: [ParsedRecord], maxColumns: Int) -> Bool {
+    guard hasAtLeastTwoPopulatedColumns(in: records, columnCount: maxColumns) else {
+      return true
+    }
+    for record in records {
+      if let firstField = record.fields.first,
+        !(record.quotedFieldFlags.first ?? false),
+        startsWithMarkdownBlockPrefix(firstField)
+      {
+        return true
+      }
+    }
+    if isThousandsGroupedNumberColumn(records) {
+      return true
+    }
+    let hasUnquotedSpacedComma = records.contains { record in
+      for column in 1..<record.fields.count {
+        let field = record.fields[column]
+        if !(record.quotedFieldFlags[column]), !field.isEmpty,
+          field.hasPrefix(" ") || field.hasPrefix("\t")
+        {
+          return true
+        }
+      }
+      return false
+    }
+    if hasUnquotedSpacedComma {
+      return true
+    }
+    return false
+  }
+
+  private static func isThousandsGroupedNumberColumn(_ records: [ParsedRecord]) -> Bool {
+    !records.contains { $0.quotedFieldFlags.contains(true) }
+      && records.allSatisfy(isThousandsGroupedNumericRecord)
+  }
+
+  private static func hasUnquotedTab(in text: String) -> Bool {
+    var isInsideQuotes = false
+    var isAtFieldStart = true
+    let scalars = text.unicodeScalars
+    var index = scalars.startIndex
+    while index < scalars.endIndex {
+      let scalar = scalars[index]
+      if isInsideQuotes {
+        if scalar == "\"" {
+          let next = scalars.index(after: index)
+          if next < scalars.endIndex, scalars[next] == "\"" {
+            index = scalars.index(after: next)
+            continue
+          }
+          isInsideQuotes = false
+        }
+        index = scalars.index(after: index)
+        continue
+      }
+      if isAtFieldStart, scalar == "\"" {
+        isInsideQuotes = true
+        isAtFieldStart = false
+        index = scalars.index(after: index)
+        continue
+      }
+      if scalar == "\t" {
+        return true
+      }
+      if scalar == "," || scalar == "\r" || scalar == "\n" {
+        isAtFieldStart = true
+      } else {
+        isAtFieldStart = false
+      }
+      index = scalars.index(after: index)
+    }
+    return false
+  }
+
+  private static func isThousandsGroupedNumericRecord(_ record: ParsedRecord) -> Bool {
+    guard record.fields.count >= 2 else { return false }
+    var first = trimLeadingHorizontalWhitespace(record.fields[0][...])
+    guard !first.isEmpty else { return false }
+    var hasStrippedSign = false
+    var hasStrippedCurrency = false
+    while let leading = first.first {
+      if !hasStrippedSign, leading == "+" || leading == "-" || leading == "\u{2212}" {
+        hasStrippedSign = true
+        first = first.dropFirst()
+      } else if !hasStrippedCurrency,
+        leading == "$" || leading == "¥" || leading == "￥" || leading == "€"
+          || leading == "£" || leading == "₩"
+      {
+        hasStrippedCurrency = true
+        first = first.dropFirst()
+      } else {
+        break
+      }
+    }
+    guard (1...3).contains(first.count),
+      first.first != "0",
+      first.allSatisfy({ $0.isASCII && $0.isNumber })
+    else {
+      return false
+    }
+    for middleIndex in 1..<(record.fields.count - 1) {
+      let middle = record.fields[middleIndex]
+      guard middle.count == 3, middle.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+        return false
+      }
+    }
+    let last = trimTrailingHorizontalWhitespace(record.fields[record.fields.count - 1][...])
+    guard last.count >= 3 else { return false }
+    let digitsEnd = last.index(last.startIndex, offsetBy: 3)
+    guard last[..<digitsEnd].allSatisfy({ $0.isASCII && $0.isNumber }) else { return false }
+    var suffix = last[digitsEnd...]
+    if suffix.isEmpty { return true }
+    if suffix.first == "." {
+      suffix = suffix.dropFirst()
+      guard let firstFrac = suffix.first, firstFrac.isASCII, firstFrac.isNumber else {
+        return false
+      }
+      while let char = suffix.first, char.isASCII, char.isNumber {
+        suffix = suffix.dropFirst()
+      }
+    }
+    return suffix.isEmpty || suffix == "%" || suffix == "円"
+  }
+
+  private static func trimLeadingHorizontalWhitespace(_ slice: Substring) -> Substring {
+    var start = slice.startIndex
+    while start < slice.endIndex, slice[start] == " " || slice[start] == "\t" {
+      start = slice.index(after: start)
+    }
+    return slice[start..<slice.endIndex]
+  }
+
+  private static func trimTrailingHorizontalWhitespace(_ slice: Substring) -> Substring {
+    var end = slice.endIndex
+    while end > slice.startIndex {
+      let prev = slice.index(before: end)
+      guard slice[prev] == " " || slice[prev] == "\t" else { break }
+      end = prev
+    }
+    return slice[slice.startIndex..<end]
+  }
+
+  private static func hasAtLeastTwoPopulatedColumns(
+    in records: [ParsedRecord], columnCount: Int
+  ) -> Bool {
+    guard columnCount >= 2 else { return false }
+    var populatedColumns = 0
+    for column in 0..<columnCount {
+      if records.contains(where: {
+        column < $0.fields.count && hasNonWhitespaceScalar($0.fields[column])
+      }) {
+        populatedColumns += 1
+        if populatedColumns >= 2 {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  private static func isBareMarkdownOrBulletMarker(_ field: String) -> Bool {
+    let trimmed = trimHorizontalWhitespace(field[...])
+    guard let first = trimmed.first else { return false }
+    if trimmed == "-" || trimmed == "*" || trimmed == "+" || trimmed == ">" || trimmed == "•"
+      || trimmed == "・"
+    {
+      return true
+    }
+    if first == "#" {
+      let count = trimmed.count
+      return count >= 1 && count <= 6 && trimmed.allSatisfy { $0 == "#" }
+    }
+    if first.isASCII, first.isNumber {
+      var cursor = trimmed.startIndex
+      var digits = 0
+      while cursor < trimmed.endIndex, trimmed[cursor].isASCII, trimmed[cursor].isNumber,
+        digits < 9
+      {
+        digits += 1
+        cursor = trimmed.index(after: cursor)
+      }
+      guard digits >= 1, cursor < trimmed.endIndex else { return false }
+      let delimiter = trimmed[cursor]
+      guard delimiter == "." || delimiter == ")" else { return false }
+      return trimmed.index(after: cursor) == trimmed.endIndex
+    }
+    return false
+  }
+
+  private static func startsWithMarkdownBlockPrefix(_ field: String) -> Bool {
+    let trimmed = trimHorizontalWhitespace(field[...])
+    guard let first = trimmed.first else { return false }
+    if first == ">" {
+      let after = trimmed.dropFirst()
+      return after.isEmpty || after.first == " " || after.first == "\t"
+    }
+    if first == "-" || first == "*" || first == "+" {
+      let after = trimmed.dropFirst()
+      return after.first == " " || after.first == "\t"
+    }
+    if first == "#" {
+      var cursor = trimmed.startIndex
+      var hashes = 0
+      while cursor < trimmed.endIndex, trimmed[cursor] == "#", hashes < 6 {
+        hashes += 1
+        cursor = trimmed.index(after: cursor)
+      }
+      return hashes >= 1 && cursor < trimmed.endIndex
+        && (trimmed[cursor] == " " || trimmed[cursor] == "\t")
+    }
+    if first.isASCII, first.isNumber {
+      var cursor = trimmed.startIndex
+      var digits = 0
+      while cursor < trimmed.endIndex, trimmed[cursor].isASCII, trimmed[cursor].isNumber,
+        digits < 9
+      {
+        digits += 1
+        cursor = trimmed.index(after: cursor)
+      }
+      guard digits >= 1, cursor < trimmed.endIndex else { return false }
+      let delimiter = trimmed[cursor]
+      guard delimiter == "." || delimiter == ")" else { return false }
+      let afterDelimiter = trimmed.index(after: cursor)
+      return afterDelimiter < trimmed.endIndex
+        && (trimmed[afterDelimiter] == " " || trimmed[afterDelimiter] == "\t")
+    }
+    return false
   }
 
   private static func firstTwoNonEmptyLines(in text: String) -> (
