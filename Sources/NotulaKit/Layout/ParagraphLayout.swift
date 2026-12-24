@@ -96,6 +96,7 @@ public final class ParagraphLayout {
   private let edges: BlockEdges
 
   public var lineCount: Int { lines.count }
+  var isStackedTable: Bool { wrappedTable?.isStacked == true }
 
   convenience init(
     units: [UInt16], content: LineContent, marked: MarkedText?, width: CGFloat, theme: NoteTheme,
@@ -130,7 +131,8 @@ public final class ParagraphLayout {
     attachmentDescriptor: AttachmentDescriptor? = nil,
     attachmentProvider: (any AttachmentProviderProtocol)?,
     displayMathRole: DisplayMathRole? = nil,
-    mathRenderer: (any MathRendererProtocol)?
+    mathRenderer: (any MathRendererProtocol)?,
+    isHorizontalScrollEnabled: Bool = false
   ) {
     self.isCollapsed = isCollapsed
     self.edges = edges
@@ -188,7 +190,8 @@ public final class ParagraphLayout {
     wrappedTable = naturalTable.flatMap {
       WrappedTableLayout(
         table: $0, availableWidth: width - quoteInset, bodySize: bodySize,
-        hasHardBreaks: hasCellLineBreaks)
+        hasHardBreaks: hasCellLineBreaks,
+        isHorizontalScrollEnabled: isHorizontalScrollEnabled)
     }
     self.table = wrappedTable?.geometry ?? naturalTable
     let isBaseBold = spec.isBold
@@ -638,6 +641,12 @@ public final class ParagraphLayout {
   // MARK: Drawing
 
   func draw(in context: CGContext, origin: CGPoint, fullWidth: CGFloat) {
+    draw(in: context, origin: origin, fullWidth: fullWidth, horizontalScrollOffset: 0)
+  }
+
+  func draw(
+    in context: CGContext, origin: CGPoint, fullWidth: CGFloat, horizontalScrollOffset: CGFloat
+  ) {
     guard !isCollapsed else { return }
     if let alert, quoteDepth > 0 {
       context.setFillColor(theme.alertColor(alert).copy(alpha: 0.07) ?? theme.codeBackground)
@@ -653,6 +662,26 @@ public final class ParagraphLayout {
       context.setFillColor(barColor)
       context.fill(
         CGRect(x: origin.x + CGFloat(level) * 14, y: origin.y, width: 3, height: height))
+    }
+    var isTableClipped = false
+    if let table, tableKind != nil {
+      let quoteInset = CGFloat(quoteDepth) * 14
+      let availableTableWidth = max(0, fullWidth - quoteInset)
+      if table.totalWidth > availableTableWidth {
+        let clampedScroll = max(
+          0, min(horizontalScrollOffset, table.totalWidth - availableTableWidth))
+        context.saveGState()
+        context.clip(
+          to: CGRect(
+            x: origin.x + quoteInset, y: origin.y, width: availableTableWidth, height: height))
+        context.translateBy(x: -clampedScroll, y: 0)
+        isTableClipped = true
+      }
+    }
+    defer {
+      if isTableClipped {
+        context.restoreGState()
+      }
     }
     if let table, let tableKind {
       let left = origin.x + CGFloat(quoteDepth) * 14

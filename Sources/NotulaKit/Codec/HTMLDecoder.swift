@@ -26,6 +26,7 @@ public struct HTMLDecoder: Sendable {
     var units: [UInt16]
     var spans: [InlineSpan]
     var alignment: TableAlignment
+    var width: Double?
   }
 
   private enum LineOrigin: Equatable {
@@ -625,6 +626,18 @@ public struct HTMLDecoder: Sendable {
         }
       }
 
+      let colgroupWidths = HTMLDecoder.collectTableColumnWidths(
+        from: element, columnCount: columnCount)
+      var resolvedWidths = [Double?](repeating: nil, count: columnCount)
+      for col in 0..<columnCount {
+        if col < colgroupWidths.count, let width = colgroupWidths[col] {
+          resolvedWidths[col] = width
+        } else if col < rows[0].count, let width = rows[0][col].width {
+          resolvedWidths[col] = width
+        }
+      }
+      let parsedWidths = resolvedWidths.contains(where: { $0 != nil }) ? resolvedWidths : nil
+
       emitLine(
         HTMLDecoder.makeTableLine(
           cells: rows[0],
@@ -633,7 +646,9 @@ public struct HTMLDecoder: Sendable {
         origin: .other)
       emitLine(
         LineContent(
-          block: BlockStyle(kind: .tableDelimiter(alignments: alignments), quote: quoteDepth)),
+          block: BlockStyle(
+            kind: .tableDelimiter(alignments: alignments), quote: quoteDepth,
+            tableColumnWidths: parsedWidths)),
         origin: .other)
       for row in rows.dropFirst() {
         emitLine(
@@ -932,6 +947,65 @@ public struct HTMLDecoder: Sendable {
     return nil
   }
 
+  private static func collectTableColumnWidths(
+    from table: Element, columnCount: Int
+  ) -> [Double?] {
+    var widths: [Double?] = []
+    for child in table.children {
+      guard case .element(let childElement) = child else { continue }
+      if childElement.tag == "colgroup" {
+        for colNode in childElement.children {
+          guard case .element(let colElement) = colNode, colElement.tag == "col" else { continue }
+          let span = max(1, min(columnCount, Int(colElement.attributes["span"] ?? "") ?? 1))
+          let width = parseTableColumnWidth(from: colElement.attributes)
+          for _ in 0..<span where widths.count < columnCount {
+            widths.append(width)
+          }
+        }
+      } else if childElement.tag == "col" {
+        let span = max(1, min(columnCount, Int(childElement.attributes["span"] ?? "") ?? 1))
+        let width = parseTableColumnWidth(from: childElement.attributes)
+        for _ in 0..<span where widths.count < columnCount {
+          widths.append(width)
+        }
+      }
+    }
+    return widths
+  }
+
+  private static func parseTableColumnWidth(from attributes: [String: String]) -> Double? {
+    let css = parseCSSProperties(attributes["style"])
+    if let cssWidth = css["width"], let parsed = parseCSSPixelWidth(cssWidth) {
+      return parsed
+    }
+    if let htmlWidth = attributes["width"], let parsed = parseHTMLWidthAttribute(htmlWidth) {
+      return parsed
+    }
+    return nil
+  }
+
+  private static func parseCSSPixelWidth(_ raw: String) -> Double? {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if trimmed.hasSuffix("!important") {
+      trimmed = String(trimmed.dropLast("!important".count))
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    guard trimmed.hasSuffix("px") else { return nil }
+    let numberText = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let value = Double(numberText), value.isFinite, value > 0 else { return nil }
+    return value
+  }
+
+  private static func parseHTMLWidthAttribute(_ raw: String) -> Double? {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !trimmed.isEmpty, !trimmed.hasSuffix("%") else { return nil }
+    if trimmed.hasSuffix("px") {
+      trimmed = String(trimmed.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    guard let value = Double(trimmed), value.isFinite, value > 0 else { return nil }
+    return value
+  }
+
   private static func collectTableRows(from table: Element) -> [Element] {
     var headRows: [Element] = []
     var bodyRows: [Element] = []
@@ -981,7 +1055,8 @@ public struct HTMLDecoder: Sendable {
     return TableCell(
       units: units,
       spans: spans,
-      alignment: tableAlignment(from: cellElement.attributes))
+      alignment: tableAlignment(from: cellElement.attributes),
+      width: parseTableColumnWidth(from: cellElement.attributes))
   }
 
   private static func appendTableCellNodes(_ nodes: [Node], into collector: inout InlineCollector) {

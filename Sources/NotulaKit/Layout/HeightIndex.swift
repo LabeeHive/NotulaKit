@@ -21,16 +21,18 @@ struct HeightIndex {
     }
   }
 
-  mutating func set(_ index: Int, _ value: CGFloat) {
+  @discardableResult
+  mutating func set(_ index: Int, _ value: CGFloat) -> Bool {
     let sanitized = Self.sanitizedHeight(value)
     let delta = sanitized - heights[index]
-    guard delta != 0 else { return }
+    guard delta != 0 else { return false }
     heights[index] = sanitized
     var node = index + 1
     while node < tree.count {
       tree[node] += delta
       node += node & -node
     }
+    return true
   }
 
   func prefix(_ count: Int) -> CGFloat {

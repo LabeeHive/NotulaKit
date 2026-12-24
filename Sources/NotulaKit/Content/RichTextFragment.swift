@@ -131,15 +131,18 @@ public struct RichTextFragment: Codable, Equatable, Sendable {
     public var quote: Int
     public var hardBreak: HardBreak
     public var isListContinuation: Bool
+    public var tableColumnWidths: [Double?]?
 
     public init(
-      kind: Kind, depth: Int, quote: Int, hardBreak: HardBreak, isListContinuation: Bool
+      kind: Kind, depth: Int, quote: Int, hardBreak: HardBreak, isListContinuation: Bool,
+      tableColumnWidths: [Double?]? = nil
     ) {
       self.kind = kind
       self.depth = depth
       self.quote = quote
       self.hardBreak = hardBreak
       self.isListContinuation = isListContinuation
+      self.tableColumnWidths = tableColumnWidths
     }
   }
 
@@ -285,7 +288,9 @@ public struct RichTextFragment: Codable, Equatable, Sendable {
       depth: block.depth,
       quote: block.quote,
       hardBreak: hardBreak,
-      isListContinuation: block.isListContinuation)
+      isListContinuation: block.isListContinuation,
+      tableColumnWidths: BlockStyle.normalizedTableColumnWidths(
+        block.tableColumnWidths, for: block.kind))
   }
 
   private static func decodeBlock(_ block: Block) -> BlockStyle {
@@ -301,7 +306,8 @@ public struct RichTextFragment: Codable, Equatable, Sendable {
       depth: block.depth,
       quote: block.quote,
       hardBreak: hardBreak,
-      isListContinuation: block.isListContinuation)
+      isListContinuation: block.isListContinuation,
+      tableColumnWidths: block.tableColumnWidths)
   }
 
   private static func decodeKind(_ kind: Block.Kind) -> BlockKind {

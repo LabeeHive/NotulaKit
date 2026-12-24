@@ -146,11 +146,20 @@ public enum StructureRules {
           if isExpectingDelimiter, tableQuote == block.quote {
             isExpectingDelimiter = false
             var targetBlock = block
-            if alignments.count != tableColumns {
+            let currentWidths = block.tableColumnWidths
+            let hasMismatchedWidths = currentWidths.map { $0.count != tableColumns } ?? false
+            if alignments.count != tableColumns || hasMismatchedWidths {
               var fixed = Array(alignments.prefix(tableColumns))
               while fixed.count < tableColumns { fixed.append(.none) }
+              var fixedWidths: [Double?]?
+              if let widths = currentWidths {
+                var adjusted = Array(widths.prefix(tableColumns))
+                while adjusted.count < tableColumns { adjusted.append(nil) }
+                fixedWidths = adjusted.contains(where: { $0 != nil }) ? adjusted : nil
+              }
               targetBlock = BlockStyle(
-                kind: .tableDelimiter(alignments: fixed), quote: block.quote)
+                kind: .tableDelimiter(alignments: fixed), quote: block.quote,
+                tableColumnWidths: fixedWidths)
               content = rewritten(from: content, text: content.text, block: targetBlock)
             }
             if !content.isEmpty {
