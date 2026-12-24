@@ -16,9 +16,12 @@ protocol EditorHostProtocol: AnyObject {
   var hasPendingExport: Bool { get }
   var visibleRect: CGRect { get }
   var highlightedBlockRange: ClosedRange<Int>? { get }
+  var tableCellSelection: EditorTableCellSelection? { get set }
   var onStateChange: (() -> Void)? { get set }
   var onMetrics: ((EditMetrics) -> Void)? { get set }
   var onBeforePaste: ((String?, TextPosition) -> Bool)? { get set }
+  var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)? { get set }
+  var onDropItems: (([EditorDropItem], TextPosition) -> Bool)? { get set }
   var onInterceptKey: ((EditorInterceptedKey) -> Bool)? { get set }
 
   func performEdit(_ action: () -> Void)
@@ -34,7 +37,19 @@ protocol EditorHostProtocol: AnyObject {
 
 extension EditorHostProtocol {
   var headingOutline: EditorHeadingOutline? { nil }
+  var tableCellSelection: EditorTableCellSelection? {
+    get { nil }
+    set {}
+  }
   var onMetrics: ((EditMetrics) -> Void)? {
+    get { nil }
+    set {}
+  }
+  var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)? {
+    get { nil }
+    set {}
+  }
+  var onDropItems: (([EditorDropItem], TextPosition) -> Bool)? {
     get { nil }
     set {}
   }

@@ -28,10 +28,21 @@ public final class NotulaEditorSession {
   public private(set) var currentAlert: EditorAlertInfo?
   public private(set) var blockCapabilities = NotulaEditorSession.detachedBlockCapabilities
   public private(set) var highlightedBlockRange: ClosedRange<Int>?
+  public private(set) var tableCellSelection: EditorTableCellSelection?
   public private(set) var isAttached = false
   public private(set) var isFocused = false
-  @ObservationIgnored public var onInterceptPaste: ((String?, EditorInsertionAnchor) -> Bool)?
-  @ObservationIgnored public var onInterceptKey: ((EditorInterceptedKey) -> Bool)?
+  @ObservationIgnored public var onInterceptPaste: ((String?, EditorInsertionAnchor) -> Bool)? {
+    didSet { syncHostHooks() }
+  }
+  @ObservationIgnored public var onInterceptPastePayload: ((EditorPastePayload) -> Bool)? {
+    didSet { syncHostHooks() }
+  }
+  @ObservationIgnored public var onDrop: ((EditorDropPayload) -> Bool)? {
+    didSet { syncHostHooks() }
+  }
+  @ObservationIgnored public var onInterceptKey: ((EditorInterceptedKey) -> Bool)? {
+    didSet { syncHostHooks() }
+  }
   @ObservationIgnored public var onCaretParagraphChange: ((EditorCaretParagraphContext) -> Void)?
   @ObservationIgnored public var onMetrics: ((EditMetrics) -> Void)?
 
@@ -135,19 +146,7 @@ public final class NotulaEditorSession {
       guard let self, let newHost, self.host === newHost else { return }
       self.onMetrics?(metrics)
     }
-    newHost.onBeforePaste = { [weak self, weak newHost] text, position in
-      guard let self, let newHost, self.host === newHost else { return false }
-      guard let onInterceptPaste = self.onInterceptPaste else { return false }
-      let explicitPosition: TextPosition? =
-        (newHost.model?.selection != nil && newHost.model?.caret == position) ? nil : position
-      guard let anchor = self.insertion.capture(at: explicitPosition) else { return false }
-      return onInterceptPaste(text, anchor)
-    }
-    newHost.onInterceptKey = { [weak self, weak newHost] key in
-      guard let self, let newHost, self.host === newHost else { return false }
-      guard let onInterceptKey = self.onInterceptKey else { return false }
-      return onInterceptKey(key)
-    }
+    syncHostHooks(on: newHost)
     syncState()
   }
 
@@ -157,9 +156,12 @@ public final class NotulaEditorSession {
     target.onStateChange = nil
     target.onMetrics = nil
     target.onBeforePaste = nil
+    target.onBeforeRichPaste = nil
+    target.onDropItems = nil
     target.onInterceptKey = nil
     target.updateSearchHighlights([], activeIndex: nil)
     target.updateHighlightedBlockRange(nil)
+    target.tableCellSelection = nil
     host = nil
     while let next = pendingHosts.popLast() {
       guard next.isAlive else { continue }
@@ -176,6 +178,7 @@ public final class NotulaEditorSession {
     currentAlert = nil
     blockCapabilities = Self.detachedBlockCapabilities
     highlightedBlockRange = nil
+    tableCellSelection = nil
   }
 
   func activeHost() -> (any EditorHostProtocol)? {
@@ -246,6 +249,7 @@ public final class NotulaEditorSession {
           blockCapabilities = Self.detachedBlockCapabilities
         }
         if highlightedBlockRange != nil { highlightedBlockRange = nil }
+        if tableCellSelection != nil { tableCellSelection = nil }
         return
       }
       if !isAttached { isAttached = true }
@@ -287,9 +291,66 @@ public final class NotulaEditorSession {
       if highlightedBlockRange != nextHighlightedRange {
         highlightedBlockRange = nextHighlightedRange
       }
+      let nextTableCellSelection = host.tableCellSelection
+      if tableCellSelection != nextTableCellSelection {
+        tableCellSelection = nextTableCellSelection
+      }
     }
     if let changedCaretParagraph {
       onCaretParagraphChange?(changedCaretParagraph)
+    }
+  }
+
+  private func syncHostHooks() {
+    guard let host = activeHost() else { return }
+    syncHostHooks(on: host)
+  }
+
+  private func syncHostHooks(on targetHost: any EditorHostProtocol) {
+    if onInterceptPaste != nil {
+      targetHost.onBeforePaste = { [weak self, weak targetHost] text, position in
+        guard let self, let targetHost, self.host === targetHost else { return false }
+        guard let onInterceptPaste = self.onInterceptPaste else { return false }
+        let explicitPosition: TextPosition? =
+          (targetHost.model?.selection != nil && targetHost.model?.caret == position)
+          ? nil : position
+        guard let anchor = self.insertion.capture(at: explicitPosition) else { return false }
+        return onInterceptPaste(text, anchor)
+      }
+    } else {
+      targetHost.onBeforePaste = nil
+    }
+    if onInterceptPastePayload != nil {
+      targetHost.onBeforeRichPaste = { [weak self, weak targetHost] rawContent, position in
+        guard let self, let targetHost, self.host === targetHost else { return false }
+        guard let onInterceptPastePayload = self.onInterceptPastePayload else { return false }
+        let explicitPosition: TextPosition? =
+          (targetHost.model?.selection != nil && targetHost.model?.caret == position)
+          ? nil : position
+        guard let anchor = self.insertion.capture(at: explicitPosition) else { return false }
+        return onInterceptPastePayload(rawContent.payload(anchor: anchor))
+      }
+    } else {
+      targetHost.onBeforeRichPaste = nil
+    }
+    if onDrop != nil {
+      targetHost.onDropItems = { [weak self, weak targetHost] items, position in
+        guard let self, let targetHost, self.host === targetHost else { return false }
+        guard let onDrop = self.onDrop else { return false }
+        guard let anchor = self.insertion.capture(at: position) else { return false }
+        return onDrop(EditorDropPayload(items: items, anchor: anchor))
+      }
+    } else {
+      targetHost.onDropItems = nil
+    }
+    if onInterceptKey != nil {
+      targetHost.onInterceptKey = { [weak self, weak targetHost] key in
+        guard let self, let targetHost, self.host === targetHost else { return false }
+        guard let onInterceptKey = self.onInterceptKey else { return false }
+        return onInterceptKey(key)
+      }
+    } else {
+      targetHost.onInterceptKey = nil
     }
   }
 

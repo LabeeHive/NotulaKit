@@ -21,6 +21,10 @@ import NotulaKit
     var hasPendingExport: Bool { view?.hasPendingExport ?? false }
     var visibleRect: CGRect { view?.viewportVisibleRect ?? .zero }
     var highlightedBlockRange: ClosedRange<Int>? { view?.highlightedBlockRange }
+    var tableCellSelection: EditorTableCellSelection? {
+      get { view?.tableCellSelection }
+      set { view?.tableCellSelection = newValue }
+    }
     var onStateChange: (() -> Void)? {
       get { view?.onBridgeStateChange }
       set { view?.onBridgeStateChange = newValue }
@@ -32,6 +36,14 @@ import NotulaKit
     var onBeforePaste: ((String?, TextPosition) -> Bool)? {
       get { view?.onBeforePaste }
       set { view?.onBeforePaste = newValue }
+    }
+    var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)? {
+      get { view?.onBeforeRichPaste }
+      set { view?.onBeforeRichPaste = newValue }
+    }
+    var onDropItems: (([EditorDropItem], TextPosition) -> Bool)? {
+      get { view?.onDropItems }
+      set { view?.onDropItems = newValue }
     }
     var onInterceptKey: ((EditorInterceptedKey) -> Bool)? {
       get { view?.onInterceptKey }
@@ -105,6 +117,10 @@ import NotulaKit
     var hasPendingExport: Bool { view?.hasPendingExport ?? false }
     var visibleRect: CGRect { view?.viewportVisibleRect ?? .zero }
     var highlightedBlockRange: ClosedRange<Int>? { view?.highlightedBlockRange }
+    var tableCellSelection: EditorTableCellSelection? {
+      get { view?.tableCellSelection }
+      set { view?.tableCellSelection = newValue }
+    }
     var onStateChange: (() -> Void)? {
       get { view?.onBridgeStateChange }
       set { view?.onBridgeStateChange = newValue }
@@ -116,6 +132,14 @@ import NotulaKit
     var onBeforePaste: ((String?, TextPosition) -> Bool)? {
       get { view?.onBeforePaste }
       set { view?.onBeforePaste = newValue }
+    }
+    var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)? {
+      get { view?.onBeforeRichPaste }
+      set { view?.onBeforeRichPaste = newValue }
+    }
+    var onDropItems: (([EditorDropItem], TextPosition) -> Bool)? {
+      get { view?.onDropItems }
+      set { view?.onDropItems = newValue }
     }
     var onInterceptKey: ((EditorInterceptedKey) -> Bool)? {
       get { view?.onInterceptKey }

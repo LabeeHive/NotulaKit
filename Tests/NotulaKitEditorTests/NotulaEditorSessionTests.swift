@@ -20,6 +20,8 @@ private final class StubEditorHost: EditorHostProtocol {
   var visibleY: CGFloat = 0
   var onStateChange: (() -> Void)?
   var onBeforePaste: ((String?, TextPosition) -> Bool)?
+  var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)?
+  var onDropItems: (([EditorDropItem], TextPosition) -> Bool)?
   var onInterceptKey: ((EditorInterceptedKey) -> Bool)?
   var highlightedMatches: [FindMatch] = []
   var activeHighlightIndex: Int?
@@ -385,5 +387,66 @@ struct NotulaEditorSessionTests {
     #expect(revisionAfterComposing == revisionBeforeComposing)
     #expect(isStillComposing)
     #expect(session.codeBlocks.at(paragraph: 1)?.language == "python")
+  }
+
+  @Test func session_RichPasteAndDropHooks_ConnectOnlyWhenHandlerIsSetAndClearOnDetach() {
+    // Arrange
+    let session = NotulaEditorSession(documentID: Self.docOneID)
+    let host = StubEditorHost(markdown: "hello")
+    session.attachHost(host)
+    let pngData = Data([0x89, 0x50, 0x4E, 0x47])
+    var capturedPaste: EditorPastePayload?
+    var capturedDrop: EditorDropPayload?
+
+    // Act
+    let hasRichHookInitially = host.onBeforeRichPaste != nil
+    let hasDropHookInitially = host.onDropItems != nil
+    let hasPasteHookInitially = host.onBeforePaste != nil
+
+    session.onInterceptPastePayload = { payload in
+      capturedPaste = payload
+      return true
+    }
+    session.onDrop = { payload in
+      capturedDrop = payload
+      return true
+    }
+    let hasRichHookWhenSet = host.onBeforeRichPaste != nil
+    let hasDropHookWhenSet = host.onDropItems != nil
+    let pasteHandled =
+      host.onBeforeRichPaste?(
+        EditorRawPasteContent(
+          images: [EditorPastedImage(data: pngData, contentType: "public.png")]),
+        TextPosition(paragraph: 0, offset: 5)
+      ) ?? false
+    let dropHandled =
+      host.onDropItems?(
+        [.text("dropped")],
+        TextPosition(paragraph: 0, offset: 2)
+      ) ?? false
+
+    session.onInterceptPastePayload = nil
+    session.onDrop = nil
+    let hasRichHookAfterNil = host.onBeforeRichPaste != nil
+    let hasDropHookAfterNil = host.onDropItems != nil
+
+    session.onInterceptPastePayload = { _ in true }
+    session.detachHost(host)
+    let hasRichHookAfterDetach = host.onBeforeRichPaste != nil
+
+    // Assert
+    #expect(!hasRichHookInitially)
+    #expect(!hasDropHookInitially)
+    #expect(!hasPasteHookInitially)
+    #expect(hasRichHookWhenSet)
+    #expect(hasDropHookWhenSet)
+    #expect(pasteHandled)
+    #expect(dropHandled)
+    #expect(capturedPaste?.images.first?.data == pngData)
+    #expect(capturedDrop?.items == [.text("dropped")])
+    #expect(capturedDrop?.anchor.offset == 2)
+    #expect(!hasRichHookAfterNil)
+    #expect(!hasDropHookAfterNil)
+    #expect(!hasRichHookAfterDetach)
   }
 }

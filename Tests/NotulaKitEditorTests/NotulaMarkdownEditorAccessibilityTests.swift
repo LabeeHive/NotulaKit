@@ -3,6 +3,7 @@
   import Foundation
   import NotulaKit
   import NotulaKitEditor
+  import NotulaMarkdownKit
   import Observation
   import SwiftUI
   import Testing
@@ -23,6 +24,7 @@
 
   private struct AccessibilityHostView: View {
     @Bindable var state: AccessibilityHostState
+    var attachmentAdapters: [any AttachmentSyntaxAdapterProtocol] = []
 
     var body: some View {
       NotulaMarkdownEditor(
@@ -32,6 +34,7 @@
         ),
         accessibilityLabel: "Accessibility Editor"
       )
+      .attachmentAdapters(attachmentAdapters)
       .editorSession(state.session)
     }
   }
@@ -151,7 +154,9 @@
       let lines = (0..<paragraphCount).map { String(format: "line-%04d", $0) }
       let markdown = lines.joined(separator: "\n")
       let state = AccessibilityHostState(markdown: markdown, documentID: Self.docID)
-      let host = mount(AccessibilityHostView(state: state), width: 480)
+      let host = mount(
+        AccessibilityHostView(state: state, attachmentAdapters: [GFMAttachmentSyntaxAdapter()]),
+        width: 480)
       defer { host.window.orderOut(nil) }
       let editorView = try #require(findEditorView(in: host.hosting))
       let textClient = try #require(editorView as? NSTextInputClient)
@@ -216,6 +221,259 @@
       #expect(attributed.string == "HelあWorld\na https://example.com")
       #expect(link == URL(string: "https://example.com"))
       #expect(linkRange == NSRange(location: 12, length: 19))
+    }
+
+    @Test func editor_HeadingFormattingAndListMetadata_ExposesAccessibilityAttributes() throws {
+      // Arrange
+      let markdown = """
+        # Title
+        **bold** *italic* ~~gone~~ `code` [site](https://example.com)
+        - alpha
+        - beta
+        """
+      let state = AccessibilityHostState(markdown: markdown, documentID: Self.docID)
+      let host = mount(
+        AccessibilityHostView(state: state, attachmentAdapters: [GFMAttachmentSyntaxAdapter()]),
+        width: 480)
+      defer { host.window.orderOut(nil) }
+      let editorView = try #require(findEditorView(in: host.hosting) as? NoteTextView)
+      let fullRange = NSRange(location: 0, length: editorView.model.linearLength)
+
+      // Act
+      let attributed = try #require(editorView.accessibilityAttributedString(for: fullRange))
+      let headingFont =
+        attributed.attribute(.accessibilityFont, at: 0, effectiveRange: nil)
+        as? [NSAccessibility.FontAttributeKey: Any]
+      let bodyFont =
+        attributed.attribute(.accessibilityFont, at: 6, effectiveRange: nil)
+        as? [NSAccessibility.FontAttributeKey: Any]
+      let strikeValue =
+        attributed.attribute(.accessibilityStrikethrough, at: 18, effectiveRange: nil) as? NSNumber
+      let underlineValue =
+        attributed.attribute(.accessibilityUnderline, at: 28, effectiveRange: nil) as? NSNumber
+      let listStart = editorView.model.linearStart(of: 2)
+      let secondListStart = editorView.model.linearStart(of: 3)
+      let firstPrefix =
+        attributed.attribute(.accessibilityListItemPrefix, at: listStart, effectiveRange: nil)
+        as? NSAttributedString
+      let firstIndex =
+        attributed.attribute(.accessibilityListItemIndex, at: listStart, effectiveRange: nil)
+        as? NSNumber
+      let firstLevel =
+        attributed.attribute(.accessibilityListItemLevel, at: listStart, effectiveRange: nil)
+        as? NSNumber
+      let secondIndex =
+        attributed.attribute(.accessibilityListItemIndex, at: secondListStart, effectiveRange: nil)
+        as? NSNumber
+
+      // Assert
+      let headingSize = (headingFont?[.fontSize] as? NSNumber)?.doubleValue ?? 0
+      let bodySize = (bodyFont?[.fontSize] as? NSNumber)?.doubleValue ?? 0
+      #expect(headingFont?[.fontName] is String)
+      #expect(headingSize > bodySize)
+      #expect(strikeValue?.boolValue == true)
+      #expect(underlineValue?.intValue == NSUnderlineStyle.single.rawValue)
+      #expect(firstPrefix?.string == "•")
+      #expect(firstIndex?.intValue == 0)
+      #expect(firstLevel?.intValue == 0)
+      #expect(secondIndex?.intValue == 1)
+      if #available(macOS 26.0, *) {
+        let headingBold =
+          attributed.attribute(.accessibilityFontBoldAttribute, at: 0, effectiveRange: nil)
+          as? NSNumber
+        let italicAttr =
+          attributed.attribute(.accessibilityFontItalicAttribute, at: 11, effectiveRange: nil)
+          as? NSNumber
+        #expect(headingBold?.boolValue == true)
+        #expect(italicAttr?.boolValue == true)
+      }
+    }
+
+    @Test func editor_MisspelledAnnotationAndAttachment_ExposesAccessibilityAttributes() throws {
+      // Arrange
+      let state = AccessibilityHostState(markdown: "hello wrng world", documentID: Self.docID)
+      let host = mount(AccessibilityHostView(state: state), width: 480)
+      defer { host.window.orderOut(nil) }
+      let editorView = try #require(findEditorView(in: host.hosting) as? NoteTextView)
+      editorView.annotations.set(
+        [
+          NSAttributedString.Key.spellingState.rawValue: String(
+            NSAttributedString.SpellingState.spelling.rawValue)
+        ],
+        in: 6..<10,
+        model: editorView.model
+      )
+
+      // Act
+      let attributed = try #require(
+        editorView.accessibilityAttributedString(
+          for: NSRange(location: 0, length: editorView.model.linearLength)
+        )
+      )
+      let misspelled =
+        attributed.attribute(.accessibilityMisspelled, at: 6, effectiveRange: nil) as? NSNumber
+      let markedMisspelled =
+        attributed.attribute(.accessibilityMarkedMisspelled, at: 6, effectiveRange: nil)
+        as? NSNumber
+      let clean =
+        attributed.attribute(.accessibilityMisspelled, at: 0, effectiveRange: nil) as? NSNumber
+
+      // Assert
+      #expect(misspelled?.boolValue == true)
+      #expect(markedMisspelled?.boolValue == true)
+      #expect(clean == nil)
+    }
+
+    @Test func editor_AttachmentParagraph_ExposesAccessibilityAttachmentElement() throws {
+      // Arrange
+      let state = AccessibilityHostState(
+        markdown: "![Logo](logo.png)\nAfter", documentID: Self.docID)
+      let host = mount(
+        AccessibilityHostView(state: state, attachmentAdapters: [GFMAttachmentSyntaxAdapter()]),
+        width: 480)
+      defer { host.window.orderOut(nil) }
+      let editorView = try #require(findEditorView(in: host.hosting) as? NoteTextView)
+
+      // Act
+      let attributed = try #require(
+        editorView.accessibilityAttributedString(
+          for: NSRange(location: 0, length: editorView.model.linearLength)
+        )
+      )
+      let attachment =
+        attributed.attribute(.accessibilityAttachment, at: 0, effectiveRange: nil)
+        as? NSAccessibilityElement
+
+      // Assert
+      #expect(attachment?.accessibilityRole() == .image)
+      #expect(attachment?.accessibilityLabel() == "Logo")
+      #expect(attachment?.accessibilityIdentifier() == "logo.png")
+    }
+
+    @Test func editor_CustomRotors_NavigatesHeadingsLinksTasksTablesAndImages() throws {
+      // Arrange
+      let markdown = """
+        # Intro
+        See [Docs](https://example.com)
+        - [ ] Todo one
+        - [x] Done two
+        | A | B |
+        | --- | --- |
+        | 1 | 2 |
+
+        ![Banner](banner.png)
+        """
+      let state = AccessibilityHostState(markdown: markdown, documentID: Self.docID)
+      let host = mount(
+        AccessibilityHostView(state: state, attachmentAdapters: [GFMAttachmentSyntaxAdapter()]),
+        width: 480)
+      defer { host.window.orderOut(nil) }
+      let editorView = try #require(findEditorView(in: host.hosting) as? NoteTextView)
+
+      // Act
+      let rotors = editorView.accessibilityCustomRotors()
+      let headingRotor = try #require(rotors.first { $0.type == .heading })
+      let linkRotor = try #require(rotors.first { $0.type == .link })
+      let taskRotor = try #require(rotors.first { $0.type == .custom && $0.label == "Tasks" })
+      let tableRotor = try #require(rotors.first { $0.type == .table })
+      let imageRotor = try #require(rotors.first { $0.type == .image })
+
+      let firstHeading = headingRotor.itemSearchDelegate?.rotor(
+        headingRotor, resultFor: makeRotorSearch(direction: .next))
+      let firstLink = linkRotor.itemSearchDelegate?.rotor(
+        linkRotor, resultFor: makeRotorSearch(direction: .next))
+      let firstTask = taskRotor.itemSearchDelegate?.rotor(
+        taskRotor, resultFor: makeRotorSearch(direction: .next))
+      let secondTask = taskRotor.itemSearchDelegate?.rotor(
+        taskRotor, resultFor: makeRotorSearch(direction: .next, current: firstTask))
+      let firstTable = tableRotor.itemSearchDelegate?.rotor(
+        tableRotor, resultFor: makeRotorSearch(direction: .next))
+      let firstImage = imageRotor.itemSearchDelegate?.rotor(
+        imageRotor, resultFor: makeRotorSearch(direction: .next))
+
+      // Assert
+      #expect(firstHeading?.customLabel == "Intro")
+      #expect(firstLink?.customLabel == "Docs")
+      #expect(firstTask?.customLabel == "Todo one")
+      #expect(secondTask?.customLabel == "Done two")
+      #expect(firstTable?.customLabel == "A | B")
+      #expect(firstImage?.customLabel == "Banner")
+    }
+
+    @Test func editor_TaskCustomAction_TogglesTaskAndRespectsReadOnly() throws {
+      // Arrange
+      let state = AccessibilityHostState(markdown: "- [ ] Write tests", documentID: Self.docID)
+      let host = mount(AccessibilityHostView(state: state), width: 480)
+      defer { host.window.orderOut(nil) }
+      let editorView = try #require(findEditorView(in: host.hosting) as? NoteTextView)
+      editorView.model.setCaret(TextPosition(paragraph: 0, offset: 0))
+
+      // Act
+      let editableActions = editorView.accessibilityCustomActions() ?? []
+      let toggleAction = try #require(
+        editableActions.first { $0.name == "Mark Task Complete" }
+      )
+      let didToggle = invokeCustomAction(toggleAction)
+      let taskAfterToggle = editorView.model.document.paragraphs[0].content.block.kind.task
+      let actionsAfterToggle = editorView.accessibilityCustomActions() ?? []
+      editorView.isReadOnly = true
+      let readOnlyActions = editorView.accessibilityCustomActions() ?? []
+
+      // Assert
+      #expect(didToggle)
+      #expect(taskAfterToggle == .done)
+      #expect(actionsAfterToggle.contains { $0.name == "Mark Task Incomplete" })
+      #expect(!readOnlyActions.contains { $0.name.contains("Task") })
+    }
+
+    @Test func editor_LocalizedTasksRotorAndOverflowRange_WorksSafely() throws {
+      // Arrange
+      let state = AccessibilityHostState(
+        markdown: "- [ ] First task\n- [x] Second task", documentID: Self.docID)
+      let host = mount(AccessibilityHostView(state: state), width: 480)
+      defer { host.window.orderOut(nil) }
+      let editorView = try #require(findEditorView(in: host.hosting) as? NoteTextView)
+      editorView.localization = .custom { key, _ in
+        key == "editor.accessibility.rotor.tasks" ? "タスク" : nil
+      }
+
+      // Act
+      let rotors = editorView.accessibilityCustomRotors()
+      let taskRotor = try #require(rotors.first { $0.type == .custom && $0.label == "タスク" })
+      let first = taskRotor.itemSearchDelegate?.rotor(
+        taskRotor, resultFor: makeRotorSearch(direction: .next))
+      let overflowCurrent = NSAccessibilityCustomRotor.ItemResult(targetElement: editorView)
+      overflowCurrent.targetRange = NSRange(location: Int.max - 1, length: 100)
+      let afterOverflow = taskRotor.itemSearchDelegate?.rotor(
+        taskRotor, resultFor: makeRotorSearch(direction: .next, current: overflowCurrent))
+
+      // Assert
+      #expect(first?.customLabel == "First task")
+      #expect(afterOverflow?.customLabel == "First task")
+    }
+
+    private func makeRotorSearch(
+      direction: NSAccessibilityCustomRotor.SearchDirection,
+      current: NSAccessibilityCustomRotor.ItemResult? = nil,
+      filter: String = ""
+    ) -> NSAccessibilityCustomRotor.SearchParameters {
+      let parameters = NSAccessibilityCustomRotor.SearchParameters()
+      parameters.searchDirection = direction
+      parameters.currentItem = current
+      parameters.filterString = filter
+      return parameters
+    }
+
+    private func invokeCustomAction(_ action: NSAccessibilityCustomAction) -> Bool {
+      if let handler = action.handler {
+        return handler()
+      }
+      guard let target = action.target as? NSObject, let selector = action.selector,
+        let imp = target.method(for: selector)
+      else { return false }
+      typealias Function = @convention(c) (AnyObject, Selector) -> Bool
+      let function = unsafeBitCast(imp, to: Function.self)
+      return function(target, selector)
     }
 
     private func mount<V: View>(_ view: V, width: CGFloat) -> (

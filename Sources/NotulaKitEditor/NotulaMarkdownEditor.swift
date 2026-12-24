@@ -25,7 +25,9 @@ public struct NotulaMarkdownEditor: View {
   private var mathRenderer: (any MathRendererProtocol)?
   private var theme: NoteTheme?
   private var localization: EditorLocalization = .default
+  private var inputTraits: EditorInputTraits = .default
   private var exportStrategy: EditorExportStrategy = .immediate
+  private var tableOverflowMode: TableOverflowMode = .wrap
   private var metricsHandler: ((EditMetrics) -> Void)?
   private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
   private var linkActivateHandler: ((LinkActivation) -> Bool)?
@@ -53,7 +55,9 @@ public struct NotulaMarkdownEditor: View {
       .mathRenderer(mathRenderer)
       .noteTheme(theme)
       .editorLocalization(localization)
+      .inputTraits(inputTraits)
       .exportStrategy(exportStrategy)
+      .tableOverflowMode(tableOverflowMode)
       .onMetrics(metricsHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
@@ -88,7 +92,9 @@ public struct NotulaMarkdownEditor: View {
       .mathRenderer(mathRenderer)
       .noteTheme(theme)
       .editorLocalization(localization)
+      .inputTraits(inputTraits)
       .exportStrategy(exportStrategy)
+      .tableOverflowMode(tableOverflowMode)
       .onMetrics(metricsHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
@@ -173,9 +179,21 @@ public struct NotulaMarkdownEditor: View {
     return copy
   }
 
+  public func editorInputTraits(_ traits: EditorInputTraits) -> Self {
+    var copy = self
+    copy.inputTraits = traits
+    return copy
+  }
+
   public func exportStrategy(_ strategy: EditorExportStrategy) -> Self {
     var copy = self
     copy.exportStrategy = strategy
+    return copy
+  }
+
+  public func tableOverflowMode(_ mode: TableOverflowMode) -> Self {
+    var copy = self
+    copy.tableOverflowMode = mode
     return copy
   }
 

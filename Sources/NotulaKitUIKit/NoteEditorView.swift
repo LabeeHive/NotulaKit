@@ -16,10 +16,66 @@
       var currentWidth: CGFloat
     }
 
-    private static let spellingAnnotationKey = "spelling"
-    private static let markdownPasteboardType = "jp.labee.NotulaKit.markdown"
-    private static let legacyMarkdownPasteboardType = "net.daringfireball.markdown"
-    private static let fragmentPasteboardType = "jp.labee.NotulaKit.fragment"
+    private struct ActiveTableColumnResizeDrag {
+      let tableStartParagraph: Int
+      let headerParagraphID: Int
+      let columnIndex: Int
+      let startPoint: CGPoint
+      let initialWidth: CGFloat
+      var currentWidth: CGFloat
+    }
+
+    private struct ActiveTableRowReorderDrag {
+      let tableStartParagraph: Int
+      let sourceRow: Int
+      var targetRow: Int
+    }
+
+    private struct ActiveTableColumnReorderDrag {
+      let tableStartParagraph: Int
+      let sourceColumn: Int
+      var targetColumn: Int
+    }
+
+    private struct ActiveTableHorizontalScrollDrag {
+      let tableStartParagraph: Int
+      let initialOffset: CGFloat
+    }
+
+    private enum ActiveTableInteraction {
+      case columnResize(ActiveTableColumnResizeDrag)
+      case rowReorder(ActiveTableRowReorderDrag)
+      case columnReorder(ActiveTableColumnReorderDrag)
+      case horizontalScroll(ActiveTableHorizontalScrollDrag)
+    }
+
+    private struct TableControlPalette {
+      let defaultFill: CGColor
+      let activeFill: CGColor
+      let border: CGColor
+      let grip: CGColor
+      let activeGrip: CGColor
+    }
+
+    private struct AccessibilityValueCacheKey: Equatable {
+      let documentID: ObjectIdentifier
+      let revision: Int
+      let marked: MarkedText?
+      let themeIdentifier: Int
+      let bodySize: CGFloat
+    }
+
+    private struct AccessibilityFontStyleKey: Hashable {
+      let size: CGFloat
+      let isBold: Bool
+      let isItalic: Bool
+      let isMono: Bool
+    }
+
+    static let spellingAnnotationKey = "spelling"
+    static let markdownPasteboardType = "jp.labee.NotulaKit.markdown"
+    static let legacyMarkdownPasteboardType = "net.daringfireball.markdown"
+    static let fragmentPasteboardType = "jp.labee.NotulaKit.fragment"
     private static let accessibilityNotificationInterval: Duration = .milliseconds(250)
     private static let minAttachmentResizeWidth: CGFloat = 48
 
@@ -27,6 +83,7 @@
     public let layout: NoteLayout
     package private(set) var headingOutline: EditorHeadingOutline
     package private(set) var attachmentResizer = EditorAttachmentResizer()
+    package private(set) var tableColumnResizer = EditorTableColumnResizer()
     public var attachmentAdapters: [any AttachmentSyntaxAdapterProtocol]
     var attachmentRevision = 0 {
       didSet {
@@ -36,7 +93,7 @@
     }
     public private(set) var lastEditMilliseconds = 0.0
     private(set) var metrics = EditMetrics()
-    public private(set) var annotations = TextAnnotations()
+    public internal(set) var annotations = TextAnnotations()
     public var onEdit: (() -> Void)?
     public var onMarkdownChange: ((String) -> Void)?
     public var onMetrics: ((EditMetrics) -> Void)?
@@ -52,6 +109,12 @@
         applyDefaultAccessibilityLocalization()
       }
     }
+    package var inputTraits: EditorInputTraits = .default {
+      didSet {
+        guard inputTraits != oldValue else { return }
+        applyInputTraits(inputTraits)
+      }
+    }
     public var exportStrategy: EditorExportStrategy = .immediate {
       didSet {
         if isExportingImmediately, pendingExport != nil {
@@ -63,7 +126,9 @@
       didSet {
         guard isReadOnly != oldValue else { return }
         if isReadOnly {
+          dropIndicatorPosition = nil
           cancelAllAttachmentPreviews()
+          cancelEditingTableInteractions()
           if model.marked != nil {
             inputDelegate?.textWillChange(self)
             inputDelegate?.selectionWillChange(self)
@@ -72,6 +137,7 @@
             inputDelegate?.textDidChange(self)
           }
         }
+        syncWritingToolsConfiguration()
         updateTextInteraction()
         updateCaret()
         render()
@@ -80,6 +146,14 @@
     }
     public var onBridgeStateChange: (() -> Void)?
     package var onBeforePaste: ((String?, TextPosition) -> Bool)?
+    package var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)?
+    package var onDropItems: (([EditorDropItem], TextPosition) -> Bool)?
+    package var dropIndicatorPosition: TextPosition? {
+      didSet {
+        guard dropIndicatorPosition != oldValue else { return }
+        updateDropIndicatorLayer()
+      }
+    }
     public var onInterceptKey: ((EditorInterceptedKey) -> Bool)?
     package var linkOpener: ((URL) -> Void)?
     package var searchHighlightMatches: [FindMatch] = []
@@ -103,7 +177,11 @@
     private let markdownExporter = IncrementalMarkdownExporter()
     private let contentLayer = CALayer()
     private let caretLayer = CALayer()
-    private let textChecker = UITextChecker()
+    private let dropIndicatorLayer = CALayer()
+    let textChecker = UITextChecker()
+    var storedWritingToolsCoordinator: AnyObject?
+    var storedWritingToolsDelegate: AnyObject?
+    var isApplyingWritingTools = false
     private var isPreparing = false
     private var isForwardingDeclinedPresses = false
     private var renderedBounds = CGRect.null
@@ -111,7 +189,12 @@
     private var storedAllowedWritingToolsResultOptionsRawValue: UInt?
     private var lastAccessibilityNotificationAt: ContinuousClock.Instant?
     private var lastAnnouncedSelection: Range<Int>?
+    private var lastAnnouncedStructure: EditorAccessibilityParagraphStructure?
+    private var accessibilityAttributedValueCache:
+      (key: AccessibilityValueCacheKey, value: NSAttributedString)?
     private var activeResizeDrag: ActiveResizeDrag?
+    private var storedTableCellSelection: EditorTableCellSelection?
+    private var activeTableInteraction: ActiveTableInteraction?
     private lazy var interactiveTapGesture: UITapGestureRecognizer = {
       let gesture = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
       gesture.cancelsTouchesInView = false
@@ -121,6 +204,13 @@
     private lazy var attachmentResizePanGesture: UIPanGestureRecognizer = {
       let gesture = UIPanGestureRecognizer(
         target: self, action: #selector(didPanAttachmentResizeHandle(_:)))
+      gesture.maximumNumberOfTouches = 1
+      gesture.delegate = self
+      return gesture
+    }()
+    private lazy var tableInteractionPanGesture: UIPanGestureRecognizer = {
+      let gesture = UIPanGestureRecognizer(
+        target: self, action: #selector(didPanTableInteraction(_:)))
       gesture.maximumNumberOfTouches = 1
       gesture.delegate = self
       return gesture
@@ -138,6 +228,7 @@
     public var smartQuotesType: UITextSmartQuotesType = .no
     public var smartDashesType: UITextSmartDashesType = .no
     public var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+    public var inlinePredictionType: UITextInlinePredictionType = .no
     public var keyboardType: UIKeyboardType = .default
     public var selectionAffinity: UITextStorageDirection = .forward
     public var markedTextStyle: [NSAttributedString.Key: Any]?
@@ -150,16 +241,22 @@
         return storedWritingToolsBehaviorRawValue.flatMap(UIWritingToolsBehavior.init(rawValue:))
           ?? .default
       }
-      set { storedWritingToolsBehaviorRawValue = newValue.rawValue }
+      set {
+        storedWritingToolsBehaviorRawValue = newValue.rawValue
+        syncWritingToolsConfiguration()
+      }
     }
 
     @available(iOS 18.0, *)
     public var allowedWritingToolsResultOptions: UIWritingToolsResultOptions {
       get {
         storedAllowedWritingToolsResultOptionsRawValue.map(
-          UIWritingToolsResultOptions.init(rawValue:)) ?? .plainText
+          UIWritingToolsResultOptions.init(rawValue:)) ?? [.plainText, .richText]
       }
-      set { storedAllowedWritingToolsResultOptionsRawValue = newValue.rawValue }
+      set {
+        storedAllowedWritingToolsResultOptionsRawValue = newValue.rawValue
+        syncWritingToolsConfiguration()
+      }
     }
 
     public var isEditable: Bool { !isReadOnly }
@@ -203,6 +300,26 @@
         guard layout.mathRenderer !== newValue else { return }
         layout.mathRenderer = newValue
         relayout()
+      }
+    }
+
+    package var tableOverflowMode: TableOverflowMode {
+      get { layout.tableOverflowMode }
+      set {
+        guard layout.tableOverflowMode != newValue else { return }
+        layout.tableOverflowMode = newValue
+        relayout()
+      }
+    }
+
+    package var tableCellSelection: EditorTableCellSelection? {
+      get { storedTableCellSelection }
+      set {
+        guard storedTableCellSelection != newValue else { return }
+        storedTableCellSelection = newValue
+        render()
+        updateCaret()
+        onBridgeStateChange?()
       }
     }
 
@@ -312,36 +429,18 @@
       set { super.accessibilityTraits = newValue }
     }
 
+    public override var accessibilityAttributedValue: NSAttributedString? {
+      get { buildAccessibilityAttributedValue() }
+      set { super.accessibilityAttributedValue = newValue }
+    }
+
+    public override var accessibilityCustomRotors: [UIAccessibilityCustomRotor]? {
+      get { buildAccessibilityCustomRotors() }
+      set { super.accessibilityCustomRotors = newValue }
+    }
+
     public override var accessibilityCustomActions: [UIAccessibilityCustomAction]? {
-      get {
-        var actions = super.accessibilityCustomActions ?? []
-        if let headingIndex = foldableHeadingParagraphForCaret() {
-          let isCollapsed = layout.isHeadingCollapsed(at: headingIndex, in: model.document)
-          let name =
-            isCollapsed
-            ? localization.resolve(
-              key: "editor.accessibility.expandSection",
-              defaultValue: "Expand Section",
-              fallback: String(
-                localized: "editor.accessibility.expandSection",
-                defaultValue: "Expand Section",
-                bundle: .module)
-            )
-            : localization.resolve(
-              key: "editor.accessibility.collapseSection",
-              defaultValue: "Collapse Section",
-              fallback: String(
-                localized: "editor.accessibility.collapseSection",
-                defaultValue: "Collapse Section",
-                bundle: .module)
-            )
-          let action = UIAccessibilityCustomAction(name: name) { [weak self] _ in
-            self?.toggleHeadingFold(at: headingIndex) ?? false
-          }
-          actions.append(action)
-        }
-        return actions.isEmpty ? nil : actions
-      }
+      get { buildAccessibilityCustomActions(base: super.accessibilityCustomActions) }
       set { super.accessibilityCustomActions = newValue }
     }
 
@@ -363,8 +462,12 @@
         guard let range = (newValue as? NoteTextRange)?.range else { return }
         let bounded = clampedRange(range)
         if model.marked == nil && bounded == model.linearSelection {
+          if storedTableCellSelection != nil {
+            tableCellSelection = nil
+          }
           return
         }
+        storedTableCellSelection = nil
         if let marked = model.linearMarked {
           if bounded.lowerBound >= marked.lowerBound && bounded.upperBound <= marked.upperBound {
             return
@@ -401,7 +504,7 @@
       CGRect(x: 0, y: contentOffset.y, width: bounds.width, height: bounds.height)
     }
 
-    private var isSpellCheckingEnabled: Bool { spellCheckingType != .no }
+    var isSpellCheckingEnabled: Bool { spellCheckingType != .no }
 
     private var isExportingImmediately: Bool {
       switch exportStrategy {
@@ -437,11 +540,19 @@
       caretLayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull()]
       caretLayer.backgroundColor = UIColor.systemBlue.cgColor
       caretLayer.isHidden = true
+      dropIndicatorLayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull()]
+      dropIndicatorLayer.backgroundColor = UIColor.systemBlue.cgColor
+      dropIndicatorLayer.cornerRadius = 1
+      dropIndicatorLayer.isHidden = true
       layer.addSublayer(contentLayer)
       layer.addSublayer(caretLayer)
+      layer.addSublayer(dropIndicatorLayer)
       addGestureRecognizer(interactiveTapGesture)
       addGestureRecognizer(attachmentResizePanGesture)
+      addGestureRecognizer(tableInteractionPanGesture)
       addInteraction(editMenuInteraction)
+      addInteraction(UIDropInteraction(delegate: self))
+      installWritingToolsCoordinatorIfAvailable()
       updateTextInteraction()
       applyTraits()
       registerForTraitChanges([
@@ -465,10 +576,16 @@
       inputDelegate?.selectionWillChange(self)
       pendingExport?.cancel()
       pendingExport = nil
+      stopWritingToolsIfActive()
+      dropIndicatorPosition = nil
       markdownExporter.reset()
       lastMarkdown = markdown
       activeResizeDrag = nil
       attachmentResizer = EditorAttachmentResizer()
+      activeTableInteraction = nil
+      cancelAllTableColumnPreviews()
+      tableColumnResizer = EditorTableColumnResizer()
+      storedTableCellSelection = nil
       if model.marked != nil {
         model.cancelComposition()
       }
@@ -480,6 +597,8 @@
       activeSearchMatchIndex = nil
       highlightedBlockRange = nil
       lastAnnouncedSelection = nil
+      lastAnnouncedStructure = nil
+      accessibilityAttributedValueCache = nil
       observeMarkdownChanges()
       contentOffset = .zero
       relayout()
@@ -495,7 +614,12 @@
       guard !Self.areUTF8BytesEqual(markdown, lastMarkdown) else { return }
       pendingExport?.cancel()
       pendingExport = nil
+      stopWritingToolsIfActive()
+      dropIndicatorPosition = nil
       cancelAllAttachmentPreviews()
+      activeTableInteraction = nil
+      cancelAllTableColumnPreviews()
+      storedTableCellSelection = nil
       let hadMarkedText = model.marked != nil
       if hadMarkedText {
         inputDelegate?.textWillChange(self)
@@ -570,6 +694,9 @@
       if activeResizeDrag != nil {
         cancelAttachmentResizeDrag()
       }
+      if activeTableInteraction != nil {
+        cancelActiveTableInteraction()
+      }
       if model.marked != nil {
         inputDelegate?.textWillChange(self)
         inputDelegate?.selectionWillChange(self)
@@ -605,6 +732,11 @@
     // MARK: Editing
 
     public func edit(_ action: () -> Void) {
+      if !isApplyingWritingTools {
+        stopWritingToolsIfActive()
+      }
+      cancelEditingTableInteractions()
+      storedTableCellSelection = nil
       let wasInsideEdit = isInsideEdit
       isInsideEdit = true
       defer { isInsideEdit = wasInsideEdit }
@@ -646,18 +778,30 @@
     }
 
     public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-      guard model.marked == nil, onInterceptKey != nil else {
+      guard model.marked == nil else {
         super.pressesBegan(presses, with: event)
         return
       }
       var unhandled: Set<UIPress> = []
       var hasDeclinedPress = false
       for press in presses {
-        if let key = press.key, let intercepted = Self.interceptedKey(for: key) {
-          if interceptKeyIfNeeded(intercepted) {
+        if let key = press.key {
+          if key.keyCode == .keyboardEscape,
+            activeTableInteraction != nil || storedTableCellSelection != nil
+          {
+            if activeTableInteraction != nil {
+              cancelActiveTableInteraction()
+            } else if storedTableCellSelection != nil {
+              tableCellSelection = nil
+            }
             continue
           }
-          hasDeclinedPress = true
+          if onInterceptKey != nil, let intercepted = Self.interceptedKey(for: key) {
+            if interceptKeyIfNeeded(intercepted) {
+              continue
+            }
+            hasDeclinedPress = true
+          }
         }
         unhandled.insert(press)
       }
@@ -697,6 +841,10 @@
 
     public func deleteBackward() {
       guard !isReadOnly else { return }
+      if model.marked == nil, let cellSelection = storedTableCellSelection {
+        clearSelectedTableCells(cellSelection)
+        return
+      }
       edit { model.deleteBackward() }
     }
 
@@ -820,6 +968,7 @@
       _ = headingOutline.toggleCollapsed(
         atParagraphIndex: paragraphIndex, visibleRect: viewportVisibleRect)
       guard layout.collapsedParagraphIDs != before else { return false }
+      storedTableCellSelection = nil
       prepareVisible()
       render()
       updateCaret()
@@ -842,9 +991,9 @@
     public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
       switch action {
       case #selector(copy(_:)):
-        return model.selection != nil
+        return model.selection != nil || storedTableCellSelection != nil
       case #selector(cut(_:)):
-        return !isReadOnly && model.selection != nil
+        return !isReadOnly && (model.selection != nil || storedTableCellSelection != nil)
       case #selector(paste(_:)):
         return !isReadOnly
           && model.marked == nil
@@ -853,6 +1002,7 @@
               Self.fragmentPasteboardType, Self.markdownPasteboardType,
               Self.legacyMarkdownPasteboardType, UTType.html.identifier,
             ])
+            || (onBeforeRichPaste != nil && hasInterceptablePasteContent(in: UIPasteboard.general))
             || (onBeforePaste != nil && !UIPasteboard.general.types.isEmpty))
       case #selector(selectAll(_:)):
         return model.linearLength > 0
@@ -884,6 +1034,12 @@
     }
 
     public override func copy(_ sender: Any?) {
+      if let cellSelection = storedTableCellSelection,
+        let tableItem = tableCellSelectionPasteboardItem(for: cellSelection)
+      {
+        UIPasteboard.general.setItems([tableItem])
+        return
+      }
       guard let plainText = model.selectedPlainText(), let markdown = model.selectedMarkdown()
       else {
         return
@@ -906,8 +1062,15 @@
     }
 
     public override func cut(_ sender: Any?) {
-      guard !isReadOnly,
-        let plainText = model.selectedPlainText(),
+      guard !isReadOnly else { return }
+      if let cellSelection = storedTableCellSelection,
+        let tableItem = tableCellSelectionPasteboardItem(for: cellSelection)
+      {
+        UIPasteboard.general.setItems([tableItem])
+        clearSelectedTableCells(cellSelection)
+        return
+      }
+      guard let plainText = model.selectedPlainText(),
         let markdown = model.selectedMarkdown()
       else { return }
       UIPasteboard.general.setItems([pasteboardItem(plainText: plainText, markdown: markdown)])
@@ -920,33 +1083,67 @@
 
     public override func paste(_ sender: Any?) {
       guard !isReadOnly, model.marked == nil else { return }
+      let cellSelectionBeforePaste = storedTableCellSelection
+      let pastePosition = cellSelectionBeforePaste.flatMap {
+        tableCellStartPosition(
+          tableStartParagraph: $0.tableStartParagraph,
+          row: $0.rowRange.lowerBound,
+          column: $0.columnRange.lowerBound)
+      }
+      let effectivePastePosition = pastePosition ?? model.caret
+      if let onBeforeRichPaste,
+        onBeforeRichPaste(
+          extractRawPasteContent(from: UIPasteboard.general), effectivePastePosition)
+      {
+        return
+      }
       let fragmentData = UIPasteboard.general.data(forPasteboardType: Self.fragmentPasteboardType)
       let hasValidFragment = fragmentData.flatMap(RichTextFragment.init(data:)) != nil
       let explicitMarkdown = pasteboardMarkdown()
       let plainText = UIPasteboard.general.string
       let text = explicitMarkdown ?? plainText
-      if let onBeforePaste, onBeforePaste(text, model.caret) {
+      if let onBeforePaste, onBeforePaste(text, effectivePastePosition) {
         return
       }
       let htmlLines = pasteboardHTML().map { HTMLDecoder().decode($0) } ?? []
-      let hasPlainText = plainText.map { !$0.isEmpty } ?? false
-      let shouldPasteHTML =
-        explicitMarkdown == nil
-        && !htmlLines.isEmpty
-        && (!hasPlainText || HTMLDecoder.hasRichFormatting(htmlLines))
-      let hasText = text.map { !$0.isEmpty } ?? false
-      guard hasValidFragment || shouldPasteHTML || hasText else { return }
+      let isInsideTable = pastePosition != nil || model.isInTable
+      let resolution = EditorTablePasteResolver.resolve(
+        fragmentData: fragmentData,
+        hasValidFragment: hasValidFragment,
+        explicitMarkdown: explicitMarkdown,
+        plainText: plainText,
+        htmlLines: htmlLines,
+        isInsideTable: isInsideTable,
+        pastePosition: pastePosition)
+      guard resolution != .none else { return }
       inputDelegate?.textWillChange(self)
       inputDelegate?.selectionWillChange(self)
       edit {
-        if let fragmentData, model.insertFragmentData(fragmentData) {
-          return
-        }
-        if shouldPasteHTML, model.insertDecodedLines(htmlLines) {
-          return
-        }
-        if let text, !text.isEmpty, !model.insertAttachment(text, adapters: attachmentAdapters) {
-          model.insertMarkdown(text)
+        switch resolution {
+        case .insertFragment(let data):
+          _ = model.insertFragmentData(data)
+        case .pasteTableRows(let rows, let targetPosition, let hasHeaderRow):
+          let outcome = EditorTableOperations.paste(
+            rows,
+            at: targetPosition,
+            hasHeaderRow: hasHeaderRow,
+            newlineMode: .htmlBreak,
+            in: model,
+            isReadOnly: isReadOnly)
+          if case .rejected(.unsupportedContext) = outcome,
+            let fallbackText = plainText ?? text, !fallbackText.isEmpty,
+            !model.insertAttachment(fallbackText, adapters: attachmentAdapters)
+          {
+            model.insertMarkdown(fallbackText)
+          }
+        case .insertDecodedLines(let lines):
+          _ = model.insertDecodedLines(lines)
+        case .insertText(let insertText):
+          if !model.insertAttachment(insertText, adapters: attachmentAdapters) {
+            model.insertMarkdown(insertText)
+          }
+        case .none:
+          break
         }
       }
       inputDelegate?.selectionDidChange(self)
@@ -965,6 +1162,7 @@
     }
 
     public override func selectAll(_ sender: Any?) {
+      storedTableCellSelection = nil
       inputDelegate?.selectionWillChange(self)
       model.selectAll()
       refresh(scrollsToCaret: false)
@@ -977,6 +1175,7 @@
       let caret = model.caret
       let word = model.wordRange(at: caret)
       guard !word.isEmpty else { return }
+      storedTableCellSelection = nil
       inputDelegate?.selectionWillChange(self)
       model.select(
         anchor: TextPosition(paragraph: caret.paragraph, offset: word.lowerBound),
@@ -997,6 +1196,9 @@
         guard let hit = layout.attachmentResizeHandleHit(at: point) else { return false }
         return attachmentResizer.canResize(paragraphID: hit.paragraphID, in: model)
       }
+      if gestureRecognizer === tableInteractionPanGesture {
+        return shouldBeginTableInteractionPan(for: tableInteractionPanGesture)
+      }
       if gestureRecognizer === panGestureRecognizer {
         let point = gestureRecognizer.location(in: self)
         if !isReadOnly, model.marked == nil,
@@ -1005,9 +1207,18 @@
         {
           return false
         }
+        if shouldBeginTableInteractionPan(for: panGestureRecognizer) {
+          return false
+        }
       }
       if gestureRecognizer === interactiveTapGesture {
         let point = gestureRecognizer.location(in: self)
+        if isInteractiveTableControlTap(at: point) {
+          return true
+        }
+        if storedTableCellSelection != nil, model.marked == nil {
+          return true
+        }
         if layout.headingFoldHit(at: point) != nil
           || (!isReadOnly && layout.checkboxHit(at: point) != nil)
           || (onAttachmentActivate != nil && layout.attachmentHit(at: point) != nil)
@@ -1017,6 +1228,9 @@
         if model.marked == nil && model.selection == nil {
           let position = layout.position(at: point)
           if (isReadOnly || !isFirstResponder) && model.linkActivation(at: position) != nil {
+            return true
+          }
+          if !isReadOnly, isSpellCheckingEnabled, misspelledWordRange(at: position) != nil {
             return true
           }
           if (onFootnoteActivate != nil
@@ -1037,7 +1251,18 @@
       _ gestureRecognizer: UIGestureRecognizer,
       shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-      gestureRecognizer === interactiveTapGesture
+      guard gestureRecognizer === interactiveTapGesture else { return false }
+      return !isInteractiveTableControlTap(at: gestureRecognizer.location(in: self))
+    }
+
+    public func gestureRecognizer(
+      _ gestureRecognizer: UIGestureRecognizer,
+      shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+      guard gestureRecognizer === interactiveTapGesture,
+        otherGestureRecognizer !== tableInteractionPanGesture
+      else { return false }
+      return isInteractiveTableControlTap(at: gestureRecognizer.location(in: self))
     }
 
     public func editMenuInteraction(
@@ -1337,6 +1562,9 @@
     private func buildEditMenu(suggestedActions: [UIMenuElement]) -> UIMenu? {
       guard model.marked == nil else { return nil }
       var leadingElements: [UIMenuElement] = []
+      if !isReadOnly {
+        leadingElements.append(contentsOf: buildSpellingMenuElements(at: model.caret))
+      }
       if isReadOnly || model.selection == nil, model.linkActivation(at: model.caret) != nil {
         let openAction = UIAction(
           title: localization.resolve(
@@ -1809,6 +2037,7 @@
     }
 
     private func moveHorizontalCommand(forward: Bool, extending: Bool) {
+      storedTableCellSelection = nil
       let hasMarkedText = model.marked != nil
       if hasMarkedText { inputDelegate?.textWillChange(self) }
       inputDelegate?.selectionWillChange(self)
@@ -1821,6 +2050,7 @@
     }
 
     private func moveVerticalCommand(up: Bool, extending: Bool) {
+      storedTableCellSelection = nil
       let hasMarkedText = model.marked != nil
       if hasMarkedText { inputDelegate?.textWillChange(self) }
       inputDelegate?.selectionWillChange(self)
@@ -1923,7 +2153,8 @@
     private func paint(in context: CGContext, rect: CGRect) {
       drawBlockHighlight(in: context, rect: rect)
       drawSearchHighlights(in: context, rect: rect)
-      if let range = model.selection {
+      drawTableCellSelection(in: context, rect: rect)
+      if storedTableCellSelection == nil, let range = model.selection {
         context.setFillColor(layout.theme.selection)
         for selected in layout.selectionRects(
           from: range.start, to: range.end, model: model, in: rect)
@@ -1932,6 +2163,8 @@
         }
       }
       layout.draw(in: context, rect: rect)
+      drawTableCellSelectionBorder(in: context, rect: rect)
+      drawTableControls(in: context, rect: rect)
       drawAttachmentResizeHandles(in: context, rect: rect)
       drawSpellingMarks(in: context, rect: rect)
     }
@@ -2087,6 +2320,796 @@
       }
     }
 
+    private func tableControlPalette() -> TableControlPalette {
+      let isDark = layout.theme.isDark
+      let defaultFill = CGColor(
+        srgbRed: isDark ? 0.16 : 0.98, green: isDark ? 0.17 : 0.98, blue: isDark ? 0.20 : 0.99,
+        alpha: isDark ? 0.85 : 0.90)
+      let activeFill =
+        layout.theme.accentColor.copy(alpha: isDark ? 0.85 : 0.90)
+        ?? CGColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 0.88)
+      let border = CGColor(
+        srgbRed: isDark ? 0.72 : 0.22, green: isDark ? 0.75 : 0.24, blue: isDark ? 0.80 : 0.28,
+        alpha: isDark ? 0.45 : 0.30)
+      let grip = CGColor(
+        srgbRed: isDark ? 0.88 : 0.25, green: isDark ? 0.90 : 0.27, blue: isDark ? 0.94 : 0.30,
+        alpha: 0.85)
+      let activeGrip = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.95)
+      return TableControlPalette(
+        defaultFill: defaultFill,
+        activeFill: activeFill,
+        border: border,
+        grip: grip,
+        activeGrip: activeGrip)
+    }
+
+    private func activeTableControlGeometry() -> EditorTableControlGeometry? {
+      switch activeTableInteraction {
+      case .columnResize(let drag):
+        if drag.tableStartParagraph >= 0, drag.tableStartParagraph < model.document.count,
+          let geometry = layout.tableControlGeometry(forTableAt: drag.tableStartParagraph)
+        {
+          return geometry
+        }
+      case .rowReorder(let drag):
+        if drag.tableStartParagraph >= 0, drag.tableStartParagraph < model.document.count,
+          let geometry = layout.tableControlGeometry(forTableAt: drag.tableStartParagraph)
+        {
+          return geometry
+        }
+      case .columnReorder(let drag):
+        if drag.tableStartParagraph >= 0, drag.tableStartParagraph < model.document.count,
+          let geometry = layout.tableControlGeometry(forTableAt: drag.tableStartParagraph)
+        {
+          return geometry
+        }
+      case .horizontalScroll, nil:
+        break
+      }
+      if let selection = storedTableCellSelection,
+        selection.tableStartParagraph >= 0,
+        selection.tableStartParagraph < model.document.count,
+        let geometry = layout.tableControlGeometry(forTableAt: selection.tableStartParagraph)
+      {
+        return geometry
+      }
+      guard model.isInTable else { return nil }
+      return layout.tableControlGeometry(forTableAt: model.caret.paragraph)
+    }
+
+    private func drawTableCellSelection(in context: CGContext, rect: CGRect) {
+      guard let selection = storedTableCellSelection,
+        selection.tableStartParagraph >= 0,
+        selection.tableStartParagraph < model.document.count,
+        let geometry = layout.tableControlGeometry(forTableAt: selection.tableStartParagraph)
+      else { return }
+      context.saveGState()
+      context.setFillColor(layout.theme.selection)
+      for rowIndex in selection.rowRange where rowIndex < geometry.cellRects.count {
+        let rowCells = geometry.cellRects[rowIndex]
+        for columnIndex in selection.columnRange where columnIndex < rowCells.count {
+          let cellRect = rowCells[columnIndex]
+          guard cellRect.width > 0, cellRect.height > 0, cellRect.intersects(rect) else {
+            continue
+          }
+          context.fill(cellRect)
+        }
+      }
+      context.restoreGState()
+    }
+
+    private func drawTableCellSelectionBorder(in context: CGContext, rect: CGRect) {
+      guard let selection = storedTableCellSelection,
+        selection.tableStartParagraph >= 0,
+        selection.tableStartParagraph < model.document.count,
+        let geometry = layout.tableControlGeometry(forTableAt: selection.tableStartParagraph)
+      else { return }
+      var unionRect = CGRect.null
+      for rowIndex in selection.rowRange where rowIndex < geometry.cellRects.count {
+        let rowCells = geometry.cellRects[rowIndex]
+        for columnIndex in selection.columnRange where columnIndex < rowCells.count {
+          let cellRect = rowCells[columnIndex]
+          guard cellRect.width > 0, cellRect.height > 0 else { continue }
+          unionRect = unionRect.union(cellRect)
+        }
+      }
+      guard !unionRect.isNull, unionRect.intersects(rect) else { return }
+      let strokeColor =
+        layout.theme.accentColor.copy(alpha: layout.theme.isDark ? 0.85 : 0.75)
+        ?? layout.theme.accentColor
+      context.saveGState()
+      context.setStrokeColor(strokeColor)
+      context.setLineWidth(1.5)
+      context.stroke(unionRect.insetBy(dx: 0.75, dy: 0.75))
+      context.restoreGState()
+    }
+
+    private func drawTableControls(in context: CGContext, rect: CGRect) {
+      guard !isReadOnly, layout.count > 0, model.document.count > 0,
+        let geometry = activeTableControlGeometry()
+      else { return }
+      let palette = tableControlPalette()
+      if geometry.addRowButtonRect.width > 0,
+        geometry.addRowButtonRect.height > 0,
+        geometry.addRowButtonRect.intersects(rect)
+      {
+        drawTableControlPlusButton(
+          in: context, buttonRect: geometry.addRowButtonRect, palette: palette)
+      }
+      if geometry.addColumnButtonRect.width > 0,
+        geometry.addColumnButtonRect.height > 0,
+        geometry.addColumnButtonRect.intersects(rect)
+      {
+        drawTableControlPlusButton(
+          in: context, buttonRect: geometry.addColumnButtonRect, palette: palette)
+      }
+      let allColumnsRange = 0...max(0, geometry.columnCount - 1)
+      let allRowsRange = 0...max(0, geometry.rowCount - 1)
+      for (rowIndex, handleRect) in geometry.rowHandleRects.enumerated() {
+        guard handleRect.width > 0, handleRect.height > 0, handleRect.intersects(rect) else {
+          continue
+        }
+        let isDraggingRow: Bool
+        if case .rowReorder(let drag) = activeTableInteraction {
+          isDraggingRow =
+            drag.tableStartParagraph == geometry.tableStartParagraph && drag.sourceRow == rowIndex
+        } else {
+          isDraggingRow = false
+        }
+        let isRowSelected =
+          storedTableCellSelection.map {
+            $0.tableStartParagraph == geometry.tableStartParagraph
+              && $0.rowRange.contains(rowIndex)
+              && $0.columnRange == allColumnsRange
+          } ?? false
+        drawTableControlHandle(
+          in: context,
+          handleRect: handleRect,
+          isActive: isDraggingRow || isRowSelected,
+          isHorizontal: true,
+          palette: palette)
+      }
+      for (columnIndex, handleRect) in geometry.columnHandleRects.enumerated() {
+        guard handleRect.width > 0, handleRect.height > 0, handleRect.intersects(rect) else {
+          continue
+        }
+        let isDraggingColumn: Bool
+        if case .columnReorder(let drag) = activeTableInteraction {
+          isDraggingColumn =
+            drag.tableStartParagraph == geometry.tableStartParagraph
+            && drag.sourceColumn == columnIndex
+        } else {
+          isDraggingColumn = false
+        }
+        let isColumnSelected =
+          storedTableCellSelection.map {
+            $0.tableStartParagraph == geometry.tableStartParagraph
+              && $0.columnRange.contains(columnIndex)
+              && $0.rowRange == allRowsRange
+          } ?? false
+        drawTableControlHandle(
+          in: context,
+          handleRect: handleRect,
+          isActive: isDraggingColumn || isColumnSelected,
+          isHorizontal: false,
+          palette: palette)
+      }
+      drawTableDragIndicators(in: context, rect: rect, geometry: geometry, palette: palette)
+    }
+
+    private func drawTableControlPlusButton(
+      in context: CGContext,
+      buttonRect: CGRect,
+      palette: TableControlPalette
+    ) {
+      let radius = min(3, buttonRect.width / 4, buttonRect.height / 4)
+      let path = CGPath(
+        roundedRect: buttonRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+      context.saveGState()
+      context.setFillColor(palette.defaultFill)
+      context.addPath(path)
+      context.fillPath()
+      context.setStrokeColor(palette.border)
+      context.setLineWidth(1)
+      context.addPath(path)
+      context.strokePath()
+      let arm = min(3.5, min(buttonRect.width, buttonRect.height) / 3)
+      context.setStrokeColor(palette.grip)
+      context.setLineWidth(1.2)
+      context.setLineCap(.round)
+      context.move(to: CGPoint(x: buttonRect.midX - arm, y: buttonRect.midY))
+      context.addLine(to: CGPoint(x: buttonRect.midX + arm, y: buttonRect.midY))
+      context.move(to: CGPoint(x: buttonRect.midX, y: buttonRect.midY - arm))
+      context.addLine(to: CGPoint(x: buttonRect.midX, y: buttonRect.midY + arm))
+      context.strokePath()
+      context.restoreGState()
+    }
+
+    private func drawTableControlHandle(
+      in context: CGContext,
+      handleRect: CGRect,
+      isActive: Bool,
+      isHorizontal: Bool,
+      palette: TableControlPalette
+    ) {
+      let radius = min(3, handleRect.width / 4, handleRect.height / 4)
+      let path = CGPath(
+        roundedRect: handleRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+      context.saveGState()
+      context.setFillColor(isActive ? palette.activeFill : palette.defaultFill)
+      context.addPath(path)
+      context.fillPath()
+      context.setStrokeColor(isActive ? palette.activeFill : palette.border)
+      context.setLineWidth(1)
+      context.addPath(path)
+      context.strokePath()
+      context.setStrokeColor(isActive ? palette.activeGrip : palette.grip)
+      context.setLineWidth(1.2)
+      context.setLineCap(.round)
+      let spacing: CGFloat = 1.6
+      if isHorizontal {
+        let halfLength = max(1.5, min(4, handleRect.width / 2 - 3))
+        context.move(to: CGPoint(x: handleRect.midX - halfLength, y: handleRect.midY - spacing))
+        context.addLine(to: CGPoint(x: handleRect.midX + halfLength, y: handleRect.midY - spacing))
+        context.move(to: CGPoint(x: handleRect.midX - halfLength, y: handleRect.midY + spacing))
+        context.addLine(to: CGPoint(x: handleRect.midX + halfLength, y: handleRect.midY + spacing))
+      } else {
+        let halfLength = max(1.5, min(4, handleRect.height / 2 - 3))
+        context.move(to: CGPoint(x: handleRect.midX - spacing, y: handleRect.midY - halfLength))
+        context.addLine(to: CGPoint(x: handleRect.midX - spacing, y: handleRect.midY + halfLength))
+        context.move(to: CGPoint(x: handleRect.midX + spacing, y: handleRect.midY - halfLength))
+        context.addLine(to: CGPoint(x: handleRect.midX + spacing, y: handleRect.midY + halfLength))
+      }
+      context.strokePath()
+      context.restoreGState()
+    }
+
+    private func drawTableDragIndicators(
+      in context: CGContext,
+      rect: CGRect,
+      geometry: EditorTableControlGeometry,
+      palette: TableControlPalette
+    ) {
+      switch activeTableInteraction {
+      case .columnResize(let drag):
+        guard drag.tableStartParagraph == geometry.tableStartParagraph,
+          drag.columnIndex >= 0,
+          drag.columnIndex < geometry.columnBoundaryRects.count
+        else { return }
+        let boundary = geometry.columnBoundaryRects[drag.columnIndex]
+        guard boundary.width > 0, boundary.intersects(rect) else { return }
+        context.saveGState()
+        context.setStrokeColor(palette.activeFill)
+        context.setLineWidth(2)
+        context.move(to: CGPoint(x: boundary.midX, y: geometry.tableFrame.minY))
+        context.addLine(to: CGPoint(x: boundary.midX, y: geometry.tableFrame.maxY))
+        context.strokePath()
+        context.restoreGState()
+      case .rowReorder(let drag):
+        guard drag.tableStartParagraph == geometry.tableStartParagraph,
+          drag.targetRow != drag.sourceRow,
+          drag.targetRow >= 1,
+          drag.targetRow < geometry.rowCount
+        else { return }
+        let span = tableRowVerticalSpan(drag.targetRow, in: geometry)
+        let lineY = drag.targetRow < drag.sourceRow ? span.minY : span.maxY
+        let lineRect = CGRect(
+          x: geometry.tableFrame.minX,
+          y: lineY - 1.5,
+          width: geometry.tableFrame.width,
+          height: 3
+        )
+        guard lineRect.intersects(rect) else { return }
+        context.saveGState()
+        context.setStrokeColor(palette.activeFill)
+        context.setLineWidth(2.5)
+        context.setLineCap(.round)
+        context.move(to: CGPoint(x: geometry.tableFrame.minX, y: lineY))
+        context.addLine(to: CGPoint(x: geometry.tableFrame.maxX, y: lineY))
+        context.strokePath()
+        context.restoreGState()
+      case .columnReorder(let drag):
+        guard drag.tableStartParagraph == geometry.tableStartParagraph,
+          drag.targetColumn != drag.sourceColumn,
+          drag.targetColumn >= 0,
+          drag.targetColumn < geometry.columnCount,
+          let headerCells = geometry.cellRects.first,
+          drag.targetColumn < headerCells.count
+        else { return }
+        let targetCell = headerCells[drag.targetColumn]
+        guard targetCell.width > 0 else { return }
+        let lineX = drag.targetColumn < drag.sourceColumn ? targetCell.minX : targetCell.maxX
+        let lineRect = CGRect(
+          x: lineX - 1.5,
+          y: geometry.tableFrame.minY,
+          width: 3,
+          height: geometry.tableFrame.height
+        )
+        guard lineRect.intersects(rect) else { return }
+        context.saveGState()
+        context.setStrokeColor(palette.activeFill)
+        context.setLineWidth(2.5)
+        context.setLineCap(.round)
+        context.move(to: CGPoint(x: lineX, y: geometry.tableFrame.minY))
+        context.addLine(to: CGPoint(x: lineX, y: geometry.tableFrame.maxY))
+        context.strokePath()
+        context.restoreGState()
+      case .horizontalScroll, nil:
+        return
+      }
+    }
+
+    private func tableCellSelectionPasteboardItem(
+      for selection: EditorTableCellSelection
+    ) -> [String: Any]? {
+      guard
+        let cellRect = EditorTableOperations.readCellRect(
+          in: model,
+          tableStartParagraph: selection.tableStartParagraph,
+          rowRange: selection.rowRange,
+          columnRange: selection.columnRange
+        )
+      else { return nil }
+      let formatted = EditorTableClipboardFormatter.format(
+        rows: cellRect.rows,
+        includesHeaderRow: cellRect.includesHeader,
+        alignments: cellRect.alignments
+      )
+      return [
+        UTType.utf8PlainText.identifier: formatted.plainTextTSV,
+        UTType.html.identifier: formatted.html,
+        Self.markdownPasteboardType: formatted.markdown,
+      ]
+    }
+
+    private func clearSelectedTableCells(_ selection: EditorTableCellSelection) {
+      guard !isReadOnly, model.marked == nil else { return }
+      inputDelegate?.textWillChange(self)
+      inputDelegate?.selectionWillChange(self)
+      edit {
+        _ = EditorTableOperations.clearCellRect(
+          in: model,
+          tableStartParagraph: selection.tableStartParagraph,
+          rowRange: selection.rowRange,
+          columnRange: selection.columnRange,
+          isReadOnly: isReadOnly
+        )
+      }
+      inputDelegate?.selectionDidChange(self)
+      inputDelegate?.textDidChange(self)
+      notifyAccessibilitySelectionChanged()
+    }
+
+    private func isActiveTableControl(_ tableStartParagraph: Int) -> Bool {
+      activeTableControlGeometry()?.tableStartParagraph == tableStartParagraph
+    }
+
+    private func tableCellStartPosition(
+      tableStartParagraph: Int,
+      row: Int,
+      column: Int
+    ) -> TextPosition? {
+      guard row >= 0, column >= 0 else { return nil }
+      let paragraphIndex = row == 0 ? tableStartParagraph : tableStartParagraph + 1 + row
+      guard paragraphIndex >= 0, paragraphIndex < model.document.count else { return nil }
+      guard
+        let coordinate = EditorTableOperations.cellCoordinate(
+          in: model, at: TextPosition(paragraph: paragraphIndex, offset: 0)),
+        coordinate.tableStartParagraph == tableStartParagraph,
+        coordinate.rowIndex == row
+      else { return nil }
+      let text = model.document.paragraphs[paragraphIndex].content.text
+      let ranges = TableCellLayout.cellRanges(text)
+      guard !ranges.isEmpty else { return TextPosition(paragraph: paragraphIndex, offset: 0) }
+      let clampedColumn = min(column, ranges.count - 1)
+      return TextPosition(paragraph: paragraphIndex, offset: ranges[clampedColumn].lowerBound)
+    }
+
+    private func isInteractiveTableControlTap(at point: CGPoint) -> Bool {
+      guard !isReadOnly, model.marked == nil, let hit = layout.tableControlHit(at: point) else {
+        return false
+      }
+      switch hit {
+      case .addRow(let tableStartParagraph),
+        .addColumn(let tableStartParagraph),
+        .rowHandle(let tableStartParagraph, _),
+        .columnHandle(let tableStartParagraph, _):
+        return isActiveTableControl(tableStartParagraph)
+      case .columnResizeBoundary:
+        return false
+      }
+    }
+
+    private func shouldBeginTableInteractionPan(for gesture: UIPanGestureRecognizer) -> Bool {
+      let point = gesture.location(in: self)
+      if !isReadOnly, model.marked == nil, let hit = layout.tableControlHit(at: point) {
+        switch hit {
+        case .columnResizeBoundary:
+          let velocity = gesture.velocity(in: self)
+          return abs(velocity.x) > abs(velocity.y)
+        case .rowHandle(let tableStartParagraph, _),
+          .columnHandle(let tableStartParagraph, _):
+          return isActiveTableControl(tableStartParagraph)
+        case .addRow, .addColumn:
+          break
+        }
+      }
+      return horizontalScrollTableStart(for: gesture, at: point) != nil
+    }
+
+    private func tableStartParagraph(at point: CGPoint) -> Int? {
+      guard layout.count > 0, model.document.count > 0 else { return nil }
+      let candidate = layout.paragraphIndex(atY: point.y)
+      guard let geometry = layout.tableControlGeometry(forTableAt: candidate),
+        geometry.tableFrame.contains(point)
+      else { return nil }
+      return geometry.tableStartParagraph
+    }
+
+    private func horizontalScrollTableStart(
+      for gesture: UIPanGestureRecognizer,
+      at point: CGPoint
+    ) -> Int? {
+      guard tableOverflowMode == .scroll else { return nil }
+      let velocity = gesture.velocity(in: self)
+      guard abs(velocity.x) > abs(velocity.y) else { return nil }
+      guard let tableStart = tableStartParagraph(at: point) else { return nil }
+      guard layout.maxTableHorizontalOffset(forTableAt: tableStart) > 0 else { return nil }
+      return tableStart
+    }
+
+    private func selectTableRow(_ rowIndex: Int, inTableAt tableStartParagraph: Int) {
+      guard let geometry = layout.tableControlGeometry(forTableAt: tableStartParagraph),
+        rowIndex >= 0, rowIndex < geometry.rowCount
+      else { return }
+      let paragraphIndex =
+        rowIndex == 0 ? geometry.tableStartParagraph : geometry.tableStartParagraph + 1 + rowIndex
+      let anchorPosition = TextPosition(paragraph: paragraphIndex, offset: 0)
+      if model.caret != anchorPosition || model.selection != nil {
+        inputDelegate?.selectionWillChange(self)
+        model.setCaret(anchorPosition)
+        inputDelegate?.selectionDidChange(self)
+      }
+      storedTableCellSelection = .row(
+        rowIndex,
+        columnCount: geometry.columnCount,
+        tableStartParagraph: geometry.tableStartParagraph
+      )
+      refresh(scrollsToCaret: false)
+      notifyAccessibilitySelectionChanged()
+      onBridgeStateChange?()
+    }
+
+    private func selectTableColumn(_ columnIndex: Int, inTableAt tableStartParagraph: Int) {
+      guard let geometry = layout.tableControlGeometry(forTableAt: tableStartParagraph),
+        columnIndex >= 0, columnIndex < geometry.columnCount
+      else { return }
+      let headerText = model.document.paragraphs[geometry.tableStartParagraph].content.text
+      let cellRanges = TableCellLayout.cellRanges(headerText)
+      let offset = columnIndex < cellRanges.count ? cellRanges[columnIndex].lowerBound : 0
+      let anchorPosition = TextPosition(paragraph: geometry.tableStartParagraph, offset: offset)
+      if model.caret != anchorPosition || model.selection != nil {
+        inputDelegate?.selectionWillChange(self)
+        model.setCaret(anchorPosition)
+        inputDelegate?.selectionDidChange(self)
+      }
+      storedTableCellSelection = .column(
+        columnIndex,
+        rowCount: geometry.rowCount,
+        tableStartParagraph: geometry.tableStartParagraph
+      )
+      refresh(scrollsToCaret: false)
+      notifyAccessibilitySelectionChanged()
+      onBridgeStateChange?()
+    }
+
+    @objc private func didPanTableInteraction(_ gesture: UIPanGestureRecognizer) {
+      let point = gesture.location(in: self)
+      switch gesture.state {
+      case .began:
+        beginTableInteraction(at: point)
+      case .changed:
+        updateTableInteraction(to: point, gesture: gesture)
+      case .ended:
+        endTableInteraction()
+      case .cancelled, .failed:
+        cancelActiveTableInteraction()
+      default:
+        break
+      }
+    }
+
+    private func beginTableInteraction(at point: CGPoint) {
+      if !isReadOnly, model.marked == nil, let hit = layout.tableControlHit(at: point) {
+        switch hit {
+        case .columnResizeBoundary(let tableStartParagraph, let columnIndex):
+          beginTableColumnResize(
+            tableStartParagraph: tableStartParagraph, columnIndex: columnIndex, at: point)
+          return
+        case .rowHandle(let tableStartParagraph, let rowIndex):
+          guard isActiveTableControl(tableStartParagraph) else { break }
+          beginTableRowReorder(tableStartParagraph: tableStartParagraph, rowIndex: rowIndex)
+          return
+        case .columnHandle(let tableStartParagraph, let columnIndex):
+          guard isActiveTableControl(tableStartParagraph) else { break }
+          beginTableColumnReorder(
+            tableStartParagraph: tableStartParagraph, columnIndex: columnIndex)
+          return
+        case .addRow, .addColumn:
+          break
+        }
+      }
+      guard tableOverflowMode == .scroll,
+        let tableStart = tableStartParagraph(at: point),
+        layout.maxTableHorizontalOffset(forTableAt: tableStart) > 0,
+        tableStart >= 0,
+        tableStart < model.document.count
+      else { return }
+      let headerID = model.document.paragraphs[tableStart].id
+      let initialOffset = layout.tableHorizontalOffset(forHeaderParagraphID: headerID)
+      activeTableInteraction = .horizontalScroll(
+        ActiveTableHorizontalScrollDrag(
+          tableStartParagraph: tableStart, initialOffset: initialOffset))
+    }
+
+    private func beginTableColumnResize(
+      tableStartParagraph: Int,
+      columnIndex: Int,
+      at point: CGPoint
+    ) {
+      guard !isReadOnly, model.marked == nil,
+        let geometry = layout.tableControlGeometry(forTableAt: tableStartParagraph),
+        columnIndex >= 0, columnIndex < geometry.columnCount
+      else { return }
+      flushExport()
+      let columnWidths = layout.tableColumnWidths(forTableAt: geometry.tableStartParagraph)
+      let minWidth = CGFloat(BlockStyle.minimumTableColumnWidth)
+      let maxWidth = CGFloat(BlockStyle.maximumTableColumnWidth)
+      let rawInitialWidth: CGFloat
+      if let columnWidths, columnIndex < columnWidths.count {
+        rawInitialWidth = columnWidths[columnIndex]
+      } else {
+        rawInitialWidth = minWidth
+      }
+      let initialWidth = max(minWidth, min(rawInitialWidth, maxWidth))
+      activeTableInteraction = .columnResize(
+        ActiveTableColumnResizeDrag(
+          tableStartParagraph: geometry.tableStartParagraph,
+          headerParagraphID: geometry.headerParagraphID,
+          columnIndex: columnIndex,
+          startPoint: point,
+          initialWidth: initialWidth,
+          currentWidth: initialWidth))
+      render()
+    }
+
+    private func beginTableRowReorder(tableStartParagraph: Int, rowIndex: Int) {
+      guard !isReadOnly, model.marked == nil,
+        let geometry = layout.tableControlGeometry(forTableAt: tableStartParagraph),
+        rowIndex >= 0, rowIndex < geometry.rowCount
+      else { return }
+      if !isFirstResponder { _ = becomeFirstResponder() }
+      selectTableRow(rowIndex, inTableAt: geometry.tableStartParagraph)
+      guard rowIndex > 0 else { return }
+      activeTableInteraction = .rowReorder(
+        ActiveTableRowReorderDrag(
+          tableStartParagraph: geometry.tableStartParagraph,
+          sourceRow: rowIndex,
+          targetRow: rowIndex))
+      render()
+    }
+
+    private func beginTableColumnReorder(tableStartParagraph: Int, columnIndex: Int) {
+      guard !isReadOnly, model.marked == nil,
+        let geometry = layout.tableControlGeometry(forTableAt: tableStartParagraph),
+        columnIndex >= 0, columnIndex < geometry.columnCount
+      else { return }
+      if !isFirstResponder { _ = becomeFirstResponder() }
+      selectTableColumn(columnIndex, inTableAt: geometry.tableStartParagraph)
+      activeTableInteraction = .columnReorder(
+        ActiveTableColumnReorderDrag(
+          tableStartParagraph: geometry.tableStartParagraph,
+          sourceColumn: columnIndex,
+          targetColumn: columnIndex))
+      render()
+    }
+
+    private func updateTableInteraction(to point: CGPoint, gesture: UIPanGestureRecognizer) {
+      guard let interaction = activeTableInteraction else { return }
+      switch interaction {
+      case .columnResize(var drag):
+        let dx = point.x - drag.startPoint.x
+        let minWidth = CGFloat(BlockStyle.minimumTableColumnWidth)
+        let maxWidth = CGFloat(BlockStyle.maximumTableColumnWidth)
+        let newWidth = max(minWidth, min(maxWidth, drag.initialWidth + dx)).rounded()
+        drag.currentWidth = newWidth
+        activeTableInteraction = .columnResize(drag)
+        _ = tableColumnResizer.previewColumnWidth(
+          newWidth,
+          atColumn: drag.columnIndex,
+          inTableAt: drag.tableStartParagraph,
+          in: model,
+          layout: layout,
+          visibleRect: viewportVisibleRect,
+          isReadOnly: isReadOnly)
+        refreshAfterTableControlChange()
+      case .rowReorder(var drag):
+        guard let geometry = layout.tableControlGeometry(forTableAt: drag.tableStartParagraph)
+        else { return }
+        let targetRow = targetTableRow(forY: point.y, in: geometry)
+        guard targetRow != drag.targetRow else { return }
+        drag.targetRow = targetRow
+        activeTableInteraction = .rowReorder(drag)
+        render()
+      case .columnReorder(var drag):
+        guard let geometry = layout.tableControlGeometry(forTableAt: drag.tableStartParagraph)
+        else { return }
+        let targetColumn = targetTableColumn(forX: point.x, in: geometry)
+        guard targetColumn != drag.targetColumn else { return }
+        drag.targetColumn = targetColumn
+        activeTableInteraction = .columnReorder(drag)
+        render()
+      case .horizontalScroll(let drag):
+        let translation = gesture.translation(in: self)
+        _ = layout.setTableHorizontalOffset(
+          drag.initialOffset - translation.x, forTableAt: drag.tableStartParagraph)
+        render()
+        updateCaret()
+      }
+    }
+
+    private func endTableInteraction() {
+      guard let interaction = activeTableInteraction else { return }
+      activeTableInteraction = nil
+      switch interaction {
+      case .columnResize(let drag):
+        guard tableColumnResizer.isPreviewing(headerParagraphID: drag.headerParagraphID) else {
+          render()
+          onBridgeStateChange?()
+          return
+        }
+        let outcome = tableColumnResizer.commitColumnWidth(
+          drag.currentWidth,
+          atColumn: drag.columnIndex,
+          inTableAt: drag.tableStartParagraph,
+          in: model,
+          layout: layout,
+          isReadOnly: isReadOnly)
+        if outcome.isApplied {
+          refresh(scrollsToCaret: false)
+          if model.marked == nil { postAccessibilityLayoutChangedIfNeeded() }
+          onEdit?()
+          onBridgeStateChange?()
+        } else {
+          _ = tableColumnResizer.cancelPreview(
+            forHeaderParagraphID: drag.headerParagraphID, layout: layout)
+          refreshAfterTableControlChange()
+        }
+      case .rowReorder(let drag):
+        if drag.sourceRow >= 1, drag.targetRow >= 1, drag.sourceRow != drag.targetRow {
+          performTableOperation {
+            EditorTableOperations.moveRow(
+              from: drag.sourceRow,
+              to: drag.targetRow,
+              inTableAt: drag.tableStartParagraph,
+              in: $0,
+              isReadOnly: self.isReadOnly)
+          }
+        } else {
+          render()
+        }
+      case .columnReorder(let drag):
+        if drag.sourceColumn != drag.targetColumn {
+          performTableOperation {
+            EditorTableOperations.moveColumn(
+              from: drag.sourceColumn,
+              to: drag.targetColumn,
+              inTableAt: drag.tableStartParagraph,
+              in: $0,
+              isReadOnly: self.isReadOnly)
+          }
+        } else {
+          render()
+        }
+      case .horizontalScroll:
+        onBridgeStateChange?()
+      }
+    }
+
+    private func cancelActiveTableInteraction() {
+      guard let interaction = activeTableInteraction else { return }
+      activeTableInteraction = nil
+      switch interaction {
+      case .columnResize(let drag):
+        _ = tableColumnResizer.cancelPreview(
+          forHeaderParagraphID: drag.headerParagraphID, layout: layout)
+        refreshAfterTableControlChange()
+      case .rowReorder, .columnReorder:
+        render()
+      case .horizontalScroll:
+        onBridgeStateChange?()
+      }
+    }
+
+    private func cancelEditingTableInteractions() {
+      if let interaction = activeTableInteraction {
+        switch interaction {
+        case .columnResize, .rowReorder, .columnReorder:
+          activeTableInteraction = nil
+        case .horizontalScroll:
+          break
+        }
+      }
+      cancelAllTableColumnPreviews()
+    }
+
+    private func cancelAllTableColumnPreviews() {
+      tableColumnResizer.cancelAllPreviews(layout: layout)
+    }
+
+    private func tableRowVerticalSpan(
+      _ rowIndex: Int,
+      in geometry: EditorTableControlGeometry
+    ) -> (minY: CGFloat, maxY: CGFloat) {
+      if rowIndex >= 0, rowIndex < geometry.cellRects.count,
+        let cell = geometry.cellRects[rowIndex].first(where: { $0.height > 0 })
+      {
+        return (cell.minY, cell.maxY)
+      }
+      if rowIndex >= 0, rowIndex < geometry.rowHandleRects.count {
+        let handle = geometry.rowHandleRects[rowIndex]
+        return (handle.minY, handle.maxY)
+      }
+      return (geometry.tableFrame.minY, geometry.tableFrame.maxY)
+    }
+
+    private func targetTableRow(
+      forY y: CGFloat,
+      in geometry: EditorTableControlGeometry
+    ) -> Int {
+      guard geometry.rowCount > 1 else { return 0 }
+      var bestRow = 1
+      var bestDistance = CGFloat.greatestFiniteMagnitude
+      for rowIndex in 1..<geometry.rowCount {
+        let span = tableRowVerticalSpan(rowIndex, in: geometry)
+        let midY = (span.minY + span.maxY) / 2
+        let distance = abs(y - midY)
+        if distance < bestDistance {
+          bestDistance = distance
+          bestRow = rowIndex
+        }
+      }
+      return bestRow
+    }
+
+    private func targetTableColumn(
+      forX x: CGFloat,
+      in geometry: EditorTableControlGeometry
+    ) -> Int {
+      guard geometry.columnCount > 0 else { return 0 }
+      var bestColumn = 0
+      var bestDistance = CGFloat.greatestFiniteMagnitude
+      let headerCells = geometry.cellRects.first ?? []
+      for columnIndex in 0..<geometry.columnCount {
+        let candidateRect: CGRect
+        if columnIndex < headerCells.count, headerCells[columnIndex].width > 0 {
+          candidateRect = headerCells[columnIndex]
+        } else if columnIndex < geometry.columnHandleRects.count,
+          geometry.columnHandleRects[columnIndex].width > 0
+        {
+          candidateRect = geometry.columnHandleRects[columnIndex]
+        } else {
+          continue
+        }
+        let distance = abs(x - candidateRect.midX)
+        if distance < bestDistance {
+          bestDistance = distance
+          bestColumn = columnIndex
+        }
+      }
+      return bestColumn
+    }
+
     private func drawBlockHighlight(in context: CGContext, rect: CGRect) {
       guard let range = highlightedBlockRange, model.document.count > 0 else { return }
       let lower = max(0, range.lowerBound)
@@ -2149,12 +3172,25 @@
     }
 
     private func updateCaret() {
-      let showsCaret = !isReadOnly && isFirstResponder && model.selection == nil
-      caretLayer.isHidden = !showsCaret
-      guard showsCaret else { return }
+      let showsCaret =
+        !isReadOnly && isFirstResponder && model.selection == nil && storedTableCellSelection == nil
+      guard showsCaret else {
+        caretLayer.isHidden = true
+        return
+      }
+      let frame = caretFrame
+      if tableOverflowMode == .scroll, model.isInTable,
+        let geometry = layout.tableControlGeometry(forTableAt: model.caret.paragraph),
+        geometry.maxHorizontalScrollOffset > 0,
+        frame.maxX < geometry.tableFrame.minX || frame.minX > geometry.tableFrame.maxX
+      {
+        caretLayer.isHidden = true
+        return
+      }
+      caretLayer.isHidden = false
       CATransaction.begin()
       CATransaction.setDisableActions(true)
-      caretLayer.frame = caretFrame
+      caretLayer.frame = frame
       CATransaction.commit()
     }
 
@@ -2181,6 +3217,43 @@
         }
         inputDelegate?.selectionDidChange(self)
         inputDelegate?.textDidChange(self)
+      }
+      if !hadMarkedText, !isReadOnly, model.marked == nil,
+        let tableHit = layout.tableControlHit(at: point)
+      {
+        switch tableHit {
+        case .addRow(let tableStartParagraph):
+          guard isActiveTableControl(tableStartParagraph) else { break }
+          if !isFirstResponder { _ = becomeFirstResponder() }
+          performTableOperation {
+            EditorTableOperations.appendRow(
+              inTableAt: tableStartParagraph, in: $0, isReadOnly: self.isReadOnly)
+          }
+          return
+        case .addColumn(let tableStartParagraph):
+          guard isActiveTableControl(tableStartParagraph) else { break }
+          if !isFirstResponder { _ = becomeFirstResponder() }
+          performTableOperation {
+            EditorTableOperations.appendColumn(
+              inTableAt: tableStartParagraph, in: $0, isReadOnly: self.isReadOnly)
+          }
+          return
+        case .rowHandle(let tableStartParagraph, let rowIndex):
+          guard isActiveTableControl(tableStartParagraph) else { break }
+          if !isFirstResponder { _ = becomeFirstResponder() }
+          selectTableRow(rowIndex, inTableAt: tableStartParagraph)
+          return
+        case .columnHandle(let tableStartParagraph, let columnIndex):
+          guard isActiveTableControl(tableStartParagraph) else { break }
+          if !isFirstResponder { _ = becomeFirstResponder() }
+          selectTableColumn(columnIndex, inTableAt: tableStartParagraph)
+          return
+        case .columnResizeBoundary:
+          break
+        }
+      }
+      if storedTableCellSelection != nil {
+        tableCellSelection = nil
       }
       if !hadMarkedText, let headingIndex = layout.headingFoldHit(at: point),
         toggleHeadingFold(at: headingIndex)
@@ -2211,6 +3284,24 @@
           return
         }
       }
+      if !hadMarkedText, !isReadOnly, model.marked == nil, model.selection == nil,
+        isSpellCheckingEnabled, misspelledWordRange(at: position) != nil
+      {
+        if !isFirstResponder { _ = becomeFirstResponder() }
+        if model.caret != position {
+          inputDelegate?.selectionWillChange(self)
+          model.setCaret(position)
+          refresh(scrollsToCaret: false)
+          inputDelegate?.selectionDidChange(self)
+          notifyAccessibilitySelectionChanged()
+          onBridgeStateChange?()
+        }
+        let rect = caretFrame
+        let configuration = UIEditMenuConfiguration(
+          identifier: nil, sourcePoint: CGPoint(x: rect.midX, y: rect.minY))
+        editMenuInteraction.presentEditMenu(with: configuration)
+        return
+      }
       guard !hadMarkedText, isFirstResponder, model.selection == nil, model.marked == nil,
         position == model.caret
       else { return }
@@ -2218,21 +3309,6 @@
       let configuration = UIEditMenuConfiguration(
         identifier: nil, sourcePoint: CGPoint(x: rect.midX, y: rect.minY))
       editMenuInteraction.presentEditMenu(with: configuration)
-    }
-
-    private func foldableHeadingParagraphForCaret() -> Int? {
-      let index = model.caret.paragraph
-      guard index >= 0, index < model.document.count else { return nil }
-      if case .heading = model.document.paragraphs[index].content.block.kind {
-        return layout.headingBodyParagraphIDs(forHeadingAt: index, in: model.document).isEmpty
-          ? nil : index
-      }
-      guard
-        let ancestor = EditorHeadingOutline.ancestorHeadingParagraphs(containing: index, in: model)
-          .last
-      else { return nil }
-      return layout.headingBodyParagraphIDs(forHeadingAt: ancestor, in: model.document).isEmpty
-        ? nil : ancestor
     }
 
     @discardableResult
@@ -2371,35 +3447,11 @@
     }
 
     private func pasteboardMarkdown() -> String? {
-      let pasteboard = UIPasteboard.general
-      let types = [Self.markdownPasteboardType, Self.legacyMarkdownPasteboardType]
-      for type in types {
-        if let value = pasteboard.value(forPasteboardType: type) as? String {
-          return value
-        }
-        if let data = pasteboard.data(forPasteboardType: type),
-          let text = String(data: data, encoding: .utf8)
-        {
-          return text
-        }
-      }
-      return nil
+      Self.pasteboardMarkdownString(from: .general)
     }
 
     private func pasteboardHTML() -> String? {
-      let pasteboard = UIPasteboard.general
-      if let value = pasteboard.value(forPasteboardType: UTType.html.identifier) as? String,
-        !value.isEmpty
-      {
-        return value
-      }
-      if let data = pasteboard.data(forPasteboardType: UTType.html.identifier),
-        let html = String(data: data, encoding: .utf8),
-        !html.isEmpty
-      {
-        return html
-      }
-      return nil
+      Self.pasteboardHTMLString(from: .general)
     }
 
     private func clampedRange(_ range: Range<Int>) -> Range<Int> {
@@ -2489,19 +3541,6 @@
       }
     }
 
-    private func spellCheckLanguage() -> String {
-      let available = UITextChecker.availableLanguages
-      let candidates = [textInputMode?.primaryLanguage, Locale.preferredLanguages.first]
-        .compactMap { $0 }
-      for candidate in candidates {
-        let normalized = candidate.replacingOccurrences(of: "-", with: "_")
-        if available.contains(normalized) { return normalized }
-        let prefix = String(normalized.prefix(2))
-        if let match = available.first(where: { $0.hasPrefix(prefix) }) { return match }
-      }
-      return available.first ?? "en_US"
-    }
-
     private func drawSpellingMarks(in context: CGContext, rect: CGRect) {
       guard isSpellCheckingEnabled, model.document.count > 0 else { return }
       let first = layout.position(at: CGPoint(x: 0, y: rect.minY)).paragraph
@@ -2554,10 +3593,20 @@
     private func notifyAccessibilitySelectionChanged() {
       guard UIAccessibility.isVoiceOverRunning else { return }
       let selection = model.linearSelection
-      guard selection != lastAnnouncedSelection else { return }
+      let structure = EditorAccessibilityNavigator.structuralDescription(
+        at: model.caret, in: model.document)
+      let selectionChanged = selection != lastAnnouncedSelection
+      let structureChanged = structure != lastAnnouncedStructure
+      guard selectionChanged || structureChanged else { return }
       lastAnnouncedSelection = selection
+      lastAnnouncedStructure = structure
       if selection.isEmpty {
-        postAccessibilityLayoutChangedIfNeeded()
+        if structureChanged, let announcement = accessibilityStructureAnnouncement(for: model.caret)
+        {
+          postAccessibilityAnnouncementIfNeeded(announcement)
+        } else {
+          postAccessibilityLayoutChangedIfNeeded()
+        }
         return
       }
       guard let selectedText = model.selectedPlainText(), !selectedText.isEmpty else { return }
@@ -2653,6 +3702,24 @@
       onBridgeStateChange?()
     }
 
+    package func refreshAfterTableControlChange() {
+      prepareVisible()
+      render()
+      updateCaret()
+      onBridgeStateChange?()
+    }
+
+    package func cancelTableInteractions() {
+      let hadInteraction = activeTableInteraction != nil
+      let hadPreview = tableColumnResizer.hasActivePreview
+      let hadSelection = storedTableCellSelection != nil
+      activeTableInteraction = nil
+      cancelAllTableColumnPreviews()
+      storedTableCellSelection = nil
+      guard hadInteraction || hadPreview || hadSelection else { return }
+      refreshAfterTableControlChange()
+    }
+
     package func discardMarkedTextIfNeeded() {
       guard model.marked != nil else { return }
       inputDelegate?.textWillChange(self)
@@ -2673,6 +3740,700 @@
       }
       inputDelegate?.selectionDidChange(self)
       inputDelegate?.textDidChange(self)
+    }
+
+    static func pasteboardMarkdownString(from pasteboard: UIPasteboard) -> String? {
+      let types = [markdownPasteboardType, legacyMarkdownPasteboardType]
+      for type in types {
+        if let value = pasteboard.value(forPasteboardType: type) as? String {
+          return value
+        }
+        if let data = pasteboard.data(forPasteboardType: type),
+          let text = String(data: data, encoding: .utf8)
+        {
+          return text
+        }
+      }
+      return nil
+    }
+
+    static func pasteboardHTMLString(from pasteboard: UIPasteboard) -> String? {
+      if let value = pasteboard.value(forPasteboardType: UTType.html.identifier) as? String,
+        !value.isEmpty
+      {
+        return value
+      }
+      if let data = pasteboard.data(forPasteboardType: UTType.html.identifier),
+        let html = String(data: data, encoding: .utf8),
+        !html.isEmpty
+      {
+        return html
+      }
+      return nil
+    }
+
+    func updateDropIndicatorLayer() {
+      guard !isReadOnly, model.marked == nil, let position = dropIndicatorPosition,
+        model.document.count > 0
+      else {
+        dropIndicatorLayer.isHidden = true
+        return
+      }
+      let clamped = model.clamped(position)
+      let caret = layout.caretRect(clamped)
+      let lineWidth: CGFloat = 2
+      let lineHeight = max(caret.height, 14)
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      dropIndicatorLayer.backgroundColor = layout.theme.accentColor
+      dropIndicatorLayer.frame = CGRect(
+        x: caret.minX - lineWidth / 2,
+        y: caret.minY,
+        width: lineWidth,
+        height: lineHeight
+      )
+      dropIndicatorLayer.isHidden = false
+      CATransaction.commit()
+    }
+
+    package func applyInputTraits(_ traits: EditorInputTraits) {
+      autocorrectionType = Self.resolvedAutocorrectionTrait(traits.autocorrection)
+      spellCheckingType = Self.resolvedSpellCheckingTrait(traits.spellChecking)
+      smartQuotesType = Self.resolvedSmartQuotesTrait(traits.smartQuotes)
+      smartDashesType = Self.resolvedSmartDashesTrait(traits.smartDashes)
+      smartInsertDeleteType = Self.resolvedSmartInsertDeleteTrait(traits.smartInsertDelete)
+      if #available(iOS 17.0, *) {
+        inlinePredictionType = Self.resolvedInlinePredictionTrait(traits.inlinePrediction)
+      }
+      if isFirstResponder {
+        reloadInputViews()
+      }
+    }
+
+    package func misspelledWordRange(at position: TextPosition) -> Range<Int>? {
+      guard isSpellCheckingEnabled,
+        annotations.storedEntryCount > 0,
+        position.paragraph >= 0,
+        position.paragraph < model.document.count
+      else { return nil }
+      let base = model.linearStart(of: position.paragraph)
+      for run in annotations.runs(paragraph: position.paragraph, model: model) {
+        guard run.values[Self.spellingAnnotationKey] != nil else { continue }
+        if run.range.contains(position.offset) || run.range.upperBound == position.offset {
+          return (base + run.range.lowerBound)..<(base + run.range.upperBound)
+        }
+      }
+      return nil
+    }
+
+    package func spellingSuggestions(for linearRange: Range<Int>) -> [String] {
+      guard isSpellCheckingEnabled else { return [] }
+      let bounded = EditorWritingToolsPlanner.clampedLinearRange(linearRange, in: model)
+      guard !bounded.isEmpty else { return [] }
+      let start = model.position(linear: bounded.lowerBound)
+      let end = model.position(linear: bounded.upperBound)
+      guard start.paragraph == end.paragraph,
+        !model.isElidedByMarked(start.paragraph),
+        model.marked?.paragraph != start.paragraph
+      else { return [] }
+      let paragraphText = model.document.paragraphs[start.paragraph].content.string
+      let paragraphLength = (paragraphText as NSString).length
+      guard start.offset >= 0, end.offset > start.offset, end.offset <= paragraphLength else {
+        return []
+      }
+      let wordRange = NSRange(location: start.offset, length: end.offset - start.offset)
+      let guesses =
+        textChecker.guesses(
+          forWordRange: wordRange, in: paragraphText, language: spellCheckLanguage()) ?? []
+      return Array(guesses.prefix(5))
+    }
+
+    package func buildSpellingMenuElements(at position: TextPosition) -> [UIMenuElement] {
+      guard !isReadOnly,
+        model.marked == nil,
+        isSpellCheckingEnabled,
+        let wordRange = misspelledWordRange(at: position)
+      else { return [] }
+      let capturedModelID = ObjectIdentifier(model)
+      let capturedRevision = model.revision
+      var elements: [UIMenuElement] = spellingSuggestions(for: wordRange).map { suggestion in
+        UIAction(title: suggestion) { [weak self] _ in
+          guard let self,
+            ObjectIdentifier(self.model) == capturedModelID,
+            self.model.revision == capturedRevision
+          else { return }
+          self.applySpellingSuggestion(suggestion, replacing: wordRange)
+        }
+      }
+      let ignoreTitle = localization.resolve(
+        key: "editor.menu.ignoreSpelling",
+        defaultValue: "Ignore Spelling",
+        fallback: String(
+          localized: "editor.menu.ignoreSpelling",
+          defaultValue: "Ignore Spelling",
+          bundle: .module
+        )
+      )
+      elements.append(
+        UIAction(title: ignoreTitle, image: UIImage(systemName: "eye.slash")) { [weak self] _ in
+          guard let self,
+            ObjectIdentifier(self.model) == capturedModelID,
+            self.model.revision == capturedRevision
+          else { return }
+          self.ignoreMisspelledWord(in: wordRange)
+        }
+      )
+      return elements
+    }
+
+    package func applySpellingSuggestion(_ suggestion: String, replacing linearRange: Range<Int>) {
+      guard !isReadOnly, model.marked == nil else { return }
+      let bounded = EditorWritingToolsPlanner.clampedLinearRange(linearRange, in: model)
+      guard !bounded.isEmpty else { return }
+      inputDelegate?.textWillChange(self)
+      inputDelegate?.selectionWillChange(self)
+      edit { model.replaceText(linear: bounded, with: suggestion) }
+      inputDelegate?.selectionDidChange(self)
+      inputDelegate?.textDidChange(self)
+    }
+
+    package func ignoreMisspelledWord(in linearRange: Range<Int>) {
+      guard model.marked == nil else { return }
+      let bounded = EditorWritingToolsPlanner.clampedLinearRange(linearRange, in: model)
+      guard !bounded.isEmpty else { return }
+      let units = model.text(
+        from: model.position(linear: bounded.lowerBound),
+        to: model.position(linear: bounded.upperBound)
+      )
+      let word = String(decoding: units, as: UTF16.self)
+      guard !word.isEmpty else { return }
+      textChecker.ignoreWord(word)
+      annotations.remove(Self.spellingAnnotationKey, in: bounded, model: model)
+      checkVisibleSpelling()
+      refresh(scrollsToCaret: false)
+    }
+
+    func spellCheckLanguage() -> String {
+      let available = UITextChecker.availableLanguages
+      let candidates = [textInputMode?.primaryLanguage, Locale.preferredLanguages.first]
+        .compactMap { $0 }
+      for candidate in candidates {
+        let normalized = candidate.replacingOccurrences(of: "-", with: "_")
+        if available.contains(normalized) { return normalized }
+        let prefix = String(normalized.prefix(2))
+        if let match = available.first(where: { $0.hasPrefix(prefix) }) { return match }
+      }
+      return available.first ?? "en_US"
+    }
+
+    // MARK: - NoteEditorView
+
+    private static let accessibilityHeadingScales: [CGFloat] = [1.65, 1.38, 1.18, 1.08, 1.0, 0.94]
+
+    package func buildAccessibilityCustomRotors() -> [UIAccessibilityCustomRotor] {
+      let mappings: [(UIAccessibilityCustomRotor.SystemRotorType, EditorAccessibilityRotorKind)] = [
+        (.heading, .headings),
+        (.headingLevel1, .headingLevel(1)),
+        (.headingLevel2, .headingLevel(2)),
+        (.headingLevel3, .headingLevel(3)),
+        (.headingLevel4, .headingLevel(4)),
+        (.headingLevel5, .headingLevel(5)),
+        (.headingLevel6, .headingLevel(6)),
+        (.link, .links),
+        (.table, .tables),
+        (.image, .images),
+        (.list, .lists),
+        (.misspelledWord, .misspelledWords),
+      ]
+      var rotors = mappings.map { systemType, kind in
+        UIAccessibilityCustomRotor(systemType: systemType) { [weak self] predicate in
+          self?.searchAccessibilityRotor(kind: kind, predicate: predicate)
+        }
+      }
+      let tasksName = localization.resolve(
+        key: "editor.accessibility.rotor.tasks",
+        defaultValue: "Tasks",
+        fallback: String(
+          localized: "editor.accessibility.rotor.tasks",
+          defaultValue: "Tasks",
+          bundle: .module)
+      )
+      rotors.append(
+        UIAccessibilityCustomRotor(name: tasksName) { [weak self] predicate in
+          self?.searchAccessibilityRotor(kind: .tasks, predicate: predicate)
+        }
+      )
+      return rotors
+    }
+
+    package func buildAccessibilityCustomActions(
+      base: [UIAccessibilityCustomAction]?
+    ) -> [UIAccessibilityCustomAction]? {
+      var actions = base ?? []
+      if let headingIndex = accessibilityFoldableHeadingParagraphForCaret() {
+        let isCollapsed = layout.isHeadingCollapsed(at: headingIndex, in: model.document)
+        let name =
+          isCollapsed
+          ? localization.resolve(
+            key: "editor.accessibility.expandSection",
+            defaultValue: "Expand Section",
+            fallback: String(
+              localized: "editor.accessibility.expandSection",
+              defaultValue: "Expand Section",
+              bundle: .module)
+          )
+          : localization.resolve(
+            key: "editor.accessibility.collapseSection",
+            defaultValue: "Collapse Section",
+            fallback: String(
+              localized: "editor.accessibility.collapseSection",
+              defaultValue: "Collapse Section",
+              bundle: .module)
+          )
+        actions.append(
+          UIAccessibilityCustomAction(name: name) { [weak self] _ in
+            self?.toggleHeadingFold(at: headingIndex) ?? false
+          }
+        )
+      }
+      if !isReadOnly {
+        let index = model.caret.paragraph
+        if index >= 0, index < model.document.count,
+          let task = model.document.paragraphs[index].content.block.kind.task
+        {
+          let name =
+            task == .done
+            ? localization.resolve(
+              key: "editor.accessibility.markTaskIncomplete",
+              defaultValue: "Mark Task Incomplete",
+              fallback: String(
+                localized: "editor.accessibility.markTaskIncomplete",
+                defaultValue: "Mark Task Incomplete",
+                bundle: .module)
+            )
+            : localization.resolve(
+              key: "editor.accessibility.markTaskComplete",
+              defaultValue: "Mark Task Complete",
+              fallback: String(
+                localized: "editor.accessibility.markTaskComplete",
+                defaultValue: "Mark Task Complete",
+                bundle: .module)
+            )
+          actions.append(
+            UIAccessibilityCustomAction(name: name) { [weak self] _ in
+              guard let self, !self.isReadOnly else { return false }
+              let targetIndex = self.model.caret.paragraph
+              guard targetIndex >= 0, targetIndex < self.model.document.count,
+                self.model.document.paragraphs[targetIndex].content.block.kind.task != nil
+              else { return false }
+              self.edit { self.model.toggleTask(paragraph: targetIndex) }
+              if let announcement = self.accessibilityStructureAnnouncement(
+                for: TextPosition(paragraph: targetIndex, offset: 0))
+              {
+                self.postAccessibilityAnnouncementIfNeeded(announcement)
+              }
+              return true
+            }
+          )
+        }
+      }
+      return actions.isEmpty ? nil : actions
+    }
+
+    package func buildAccessibilityAttributedValue() -> NSAttributedString {
+      let theme = layout.theme
+      let cacheKey = AccessibilityValueCacheKey(
+        documentID: ObjectIdentifier(model.document),
+        revision: model.revision,
+        marked: model.marked,
+        themeIdentifier: theme.identifier,
+        bodySize: theme.bodySize
+      )
+      if let cached = accessibilityAttributedValueCache, cached.key == cacheKey {
+        return cached.value
+      }
+      let plain = model.plainText()
+      let result = NSMutableAttributedString(string: plain)
+      var fontCache: [AccessibilityFontStyleKey: UIFont] = [:]
+      var location = 0
+      for index in 0..<model.document.count {
+        if model.isElidedByMarked(index) { continue }
+        let content = model.document.paragraphs[index].content
+        let block = content.block
+        let length = model.displayedLength(index)
+        let hasRange = location >= 0 && length > 0 && location <= result.length - length
+        let paragraphRange = NSRange(location: location, length: length)
+
+        if hasRange {
+          if case .heading(let level) = block.kind {
+            result.addAttribute(
+              .accessibilityTextHeadingLevel,
+              value: NSNumber(value: min(max(level, 1), 6)),
+              range: paragraphRange
+            )
+          }
+          applyAccessibilityFonts(
+            to: result,
+            content: content,
+            location: location,
+            length: length,
+            theme: theme,
+            hasMarkedText: model.marked?.paragraph == index,
+            fontCache: &fontCache
+          )
+        }
+
+        if model.marked?.paragraph != index {
+          for span in content.spans {
+            let lower = max(0, min(span.range.lowerBound, length))
+            let upper = max(0, min(span.range.upperBound, length))
+            guard lower < upper else { continue }
+            let attrLocation = location + lower
+            let attrLength = upper - lower
+            guard attrLocation >= 0, attrLength > 0,
+              attrLocation <= result.length - attrLength
+            else { continue }
+            let spanRange = NSRange(location: attrLocation, length: attrLength)
+            switch span.style {
+            case .link(let target, _):
+              if let url = URL(string: target) {
+                result.addAttribute(.link, value: url, range: spanRange)
+              }
+              result.addAttribute(
+                .underlineStyle,
+                value: NSNumber(value: NSUnderlineStyle.single.rawValue),
+                range: spanRange
+              )
+            case .strike:
+              result.addAttribute(
+                .strikethroughStyle,
+                value: NSNumber(value: NSUnderlineStyle.single.rawValue),
+                range: spanRange
+              )
+            case .bold, .italic, .highlight, .code:
+              break
+            }
+          }
+        }
+        location += length + 1
+      }
+      accessibilityAttributedValueCache = (cacheKey, result)
+      return result
+    }
+
+    package func accessibilityStructureAnnouncement(for position: TextPosition) -> String? {
+      guard
+        let structure = EditorAccessibilityNavigator.structuralDescription(
+          at: position, in: model.document)
+      else { return nil }
+      var parts: [String] = []
+      if let level = structure.headingLevel {
+        let format = localization.resolve(
+          key: "editor.accessibility.headingLevelFormat",
+          defaultValue: "Heading level %@",
+          fallback: String(
+            localized: "editor.accessibility.headingLevelFormat",
+            defaultValue: "Heading level %@",
+            bundle: .module)
+        )
+        parts.append(String(format: format, String(level)))
+      }
+      if let taskIsCompleted = structure.taskIsCompleted {
+        let state =
+          taskIsCompleted
+          ? localization.resolve(
+            key: "editor.accessibility.taskCompleted",
+            defaultValue: "Completed task",
+            fallback: String(
+              localized: "editor.accessibility.taskCompleted",
+              defaultValue: "Completed task",
+              bundle: .module)
+          )
+          : localization.resolve(
+            key: "editor.accessibility.taskIncomplete",
+            defaultValue: "Incomplete task",
+            fallback: String(
+              localized: "editor.accessibility.taskIncomplete",
+              defaultValue: "Incomplete task",
+              bundle: .module)
+          )
+        parts.append(state)
+      } else if let listItem = structure.listItem {
+        let format = localization.resolve(
+          key: "editor.accessibility.listItemFormat",
+          defaultValue: "List item %@, level %@",
+          fallback: String(
+            localized: "editor.accessibility.listItemFormat",
+            defaultValue: "List item %@, level %@",
+            bundle: .module)
+        )
+        parts.append(
+          String(format: format, String(listItem.index + 1), String(listItem.level + 1)))
+      }
+      if let tableCell = structure.tableCell {
+        let format =
+          tableCell.isHeader
+          ? localization.resolve(
+            key: "editor.accessibility.tableHeaderCellFormat",
+            defaultValue: "Table header column %@ of %@, %@ rows",
+            fallback: String(
+              localized: "editor.accessibility.tableHeaderCellFormat",
+              defaultValue: "Table header column %@ of %@, %@ rows",
+              bundle: .module)
+          )
+          : localization.resolve(
+            key: "editor.accessibility.tableCellFormat",
+            defaultValue: "Row %@ of %@, column %@ of %@",
+            fallback: String(
+              localized: "editor.accessibility.tableCellFormat",
+              defaultValue: "Row %@ of %@, column %@ of %@",
+              bundle: .module)
+          )
+        if tableCell.isHeader {
+          parts.append(
+            String(
+              format: format,
+              String(tableCell.column + 1),
+              String(tableCell.columnCount),
+              String(tableCell.rowCount)
+            )
+          )
+        } else {
+          parts.append(
+            String(
+              format: format,
+              String(tableCell.row + 1),
+              String(tableCell.rowCount),
+              String(tableCell.column + 1),
+              String(tableCell.columnCount)
+            )
+          )
+        }
+      }
+      if let attachment = structure.attachment {
+        let format = localization.resolve(
+          key: "editor.accessibility.imageFormat",
+          defaultValue: "Image: %@",
+          fallback: String(
+            localized: "editor.accessibility.imageFormat",
+            defaultValue: "Image: %@",
+            bundle: .module)
+        )
+        parts.append(String(format: format, attachment.label))
+      }
+      return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
+    // MARK: - Private methods
+
+    private func searchAccessibilityRotor(
+      kind: EditorAccessibilityRotorKind,
+      predicate: UIAccessibilityCustomRotorSearchPredicate
+    ) -> UIAccessibilityCustomRotorItemResult? {
+      let misspelled = kind == .misspelledWords ? accessibilityMisspelledLinearRanges() : []
+      let items = EditorAccessibilityNavigator.items(
+        in: model, matching: kind, misspelledRanges: misspelled)
+      let currentRange = (predicate.currentItem.targetRange as? NoteTextRange)?.range
+      let forward = predicate.searchDirection == .next
+      guard
+        let match = EditorAccessibilityNavigator.nextItem(
+          in: items,
+          from: currentRange,
+          forward: forward
+        )
+      else { return nil }
+      let matchPosition = model.position(linear: match.linearRange.lowerBound)
+      if let announcement = accessibilityStructureAnnouncement(for: matchPosition) {
+        postAccessibilityAnnouncementIfNeeded(announcement)
+      }
+      return UIAccessibilityCustomRotorItemResult(
+        targetElement: self,
+        targetRange: NoteTextRange(match.linearRange)
+      )
+    }
+
+    private func accessibilityMisspelledLinearRanges() -> [Range<Int>] {
+      guard annotations.storedEntryCount > 0 else { return [] }
+      var ranges: [Range<Int>] = []
+      for index in 0..<model.document.count {
+        if model.isElidedByMarked(index) || model.marked?.paragraph == index { continue }
+        let base = model.linearStart(of: index)
+        let maxOffset = model.displayedLength(index)
+        for run in annotations.runs(paragraph: index, model: model) {
+          guard run.values[Self.spellingAnnotationKey] != nil else { continue }
+          let lower = max(0, min(run.range.lowerBound, maxOffset))
+          let upper = max(0, min(run.range.upperBound, maxOffset))
+          guard lower < upper else { continue }
+          ranges.append((base + lower)..<(base + upper))
+        }
+      }
+      return ranges
+    }
+
+    private func accessibilityFoldableHeadingParagraphForCaret() -> Int? {
+      let index = model.caret.paragraph
+      guard index >= 0, index < model.document.count else { return nil }
+      if case .heading = model.document.paragraphs[index].content.block.kind {
+        return layout.headingBodyParagraphIDs(forHeadingAt: index, in: model.document).isEmpty
+          ? nil : index
+      }
+      guard
+        let ancestor = EditorHeadingOutline.ancestorHeadingParagraphs(containing: index, in: model)
+          .last
+      else { return nil }
+      return layout.headingBodyParagraphIDs(forHeadingAt: ancestor, in: model.document).isEmpty
+        ? nil : ancestor
+    }
+
+    private func applyAccessibilityFonts(
+      to attributed: NSMutableAttributedString,
+      content: LineContent,
+      location: Int,
+      length: Int,
+      theme: NoteTheme,
+      hasMarkedText: Bool,
+      fontCache: inout [AccessibilityFontStyleKey: UIFont]
+    ) {
+      let base = accessibilityTypography(for: content.block, theme: theme)
+      if hasMarkedText || content.spans.isEmpty {
+        let key = AccessibilityFontStyleKey(
+          size: base.fontSize, isBold: base.isBold, isItalic: false, isMono: base.isMono)
+        let font = cachedAccessibilityUIFont(for: key, cache: &fontCache)
+        attributed.addAttribute(
+          .font, value: font, range: NSRange(location: location, length: length))
+        return
+      }
+      let segments = EditorAccessibilityNavigator.inlineStyleSegments(
+        in: content.spans, length: length)
+      for segment in segments {
+        let attrLocation = location + segment.range.lowerBound
+        let attrLength = segment.range.count
+        guard attrLocation >= 0, attrLength > 0,
+          attrLocation <= attributed.length - attrLength
+        else { continue }
+        let key = AccessibilityFontStyleKey(
+          size: base.fontSize,
+          isBold: base.isBold || segment.isBold,
+          isItalic: segment.isItalic,
+          isMono: base.isMono || segment.isCode
+        )
+        let font = cachedAccessibilityUIFont(for: key, cache: &fontCache)
+        attributed.addAttribute(
+          .font, value: font, range: NSRange(location: attrLocation, length: attrLength))
+      }
+    }
+
+    private func cachedAccessibilityUIFont(
+      for key: AccessibilityFontStyleKey,
+      cache: inout [AccessibilityFontStyleKey: UIFont]
+    ) -> UIFont {
+      if let cached = cache[key] {
+        return cached
+      }
+      let font = resolvedAccessibilityUIFont(
+        size: key.size, isBold: key.isBold, isItalic: key.isItalic, isMono: key.isMono)
+      cache[key] = font
+      return font
+    }
+
+    private static func resolvedAutocorrectionTrait(
+      _ trait: EditorTextInputTrait
+    ) -> UITextAutocorrectionType {
+      switch trait {
+      case .automatic: .default
+      case .enabled: .yes
+      case .disabled: .no
+      }
+    }
+
+    private static func resolvedSpellCheckingTrait(
+      _ trait: EditorTextInputTrait
+    ) -> UITextSpellCheckingType {
+      switch trait {
+      case .automatic: .default
+      case .enabled: .yes
+      case .disabled: .no
+      }
+    }
+
+    private static func resolvedSmartQuotesTrait(
+      _ trait: EditorTextInputTrait
+    ) -> UITextSmartQuotesType {
+      switch trait {
+      case .automatic: .default
+      case .enabled: .yes
+      case .disabled: .no
+      }
+    }
+
+    private static func resolvedSmartDashesTrait(
+      _ trait: EditorTextInputTrait
+    ) -> UITextSmartDashesType {
+      switch trait {
+      case .automatic: .default
+      case .enabled: .yes
+      case .disabled: .no
+      }
+    }
+
+    private static func resolvedSmartInsertDeleteTrait(
+      _ trait: EditorTextInputTrait
+    ) -> UITextSmartInsertDeleteType {
+      switch trait {
+      case .automatic: .default
+      case .enabled: .yes
+      case .disabled: .no
+      }
+    }
+
+    @available(iOS 17.0, *)
+    private static func resolvedInlinePredictionTrait(
+      _ trait: EditorTextInputTrait
+    ) -> UITextInlinePredictionType {
+      switch trait {
+      case .automatic: .default
+      case .enabled: .yes
+      case .disabled: .no
+      }
+    }
+
+    private func accessibilityTypography(for block: BlockStyle, theme: NoteTheme) -> (
+      fontSize: CGFloat, isBold: Bool, isMono: Bool
+    ) {
+      switch block.kind {
+      case .heading(let level):
+        let scale = Self.accessibilityHeadingScales[min(max(level, 1), 6) - 1]
+        return (theme.bodySize * scale, true, false)
+      case .fence:
+        return (theme.bodySize * 0.85, false, true)
+      case .code:
+        return (theme.bodySize, false, true)
+      case .alert, .tableHeader:
+        return (theme.bodySize, true, false)
+      default:
+        return (theme.bodySize, false, false)
+      }
+    }
+
+    private func resolvedAccessibilityUIFont(
+      size: CGFloat,
+      isBold: Bool,
+      isItalic: Bool,
+      isMono: Bool
+    ) -> UIFont {
+      let targetSize = isMono ? size * 0.92 : size
+      let weight: UIFont.Weight = isBold ? .bold : .regular
+      let base: UIFont
+      if isMono {
+        base = UIFont.monospacedSystemFont(ofSize: targetSize, weight: weight)
+      } else {
+        base = UIFont.systemFont(ofSize: targetSize, weight: weight)
+      }
+      var traits = base.fontDescriptor.symbolicTraits
+      if isBold { traits.insert(.traitBold) }
+      if isItalic { traits.insert(.traitItalic) }
+      guard let descriptor = base.fontDescriptor.withSymbolicTraits(traits) else { return base }
+      return UIFont(descriptor: descriptor, size: targetSize)
     }
   }
 #endif

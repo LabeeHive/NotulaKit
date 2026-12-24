@@ -20,7 +20,9 @@
     private var mathRenderer: (any MathRendererProtocol)?
     private var theme: NoteTheme?
     private var localization: EditorLocalization = .default
+    private var inputTraits: EditorInputTraits = .default
     private var exportStrategy: EditorExportStrategy = .immediate
+    private var tableOverflowMode: TableOverflowMode = .wrap
     private var metricsHandler: ((EditMetrics) -> Void)?
     private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
     private var linkActivateHandler: ((LinkActivation) -> Bool)?
@@ -77,9 +79,21 @@
       return copy
     }
 
+    package func inputTraits(_ traits: EditorInputTraits) -> Self {
+      var copy = self
+      copy.inputTraits = traits
+      return copy
+    }
+
     package func exportStrategy(_ strategy: EditorExportStrategy) -> Self {
       var copy = self
       copy.exportStrategy = strategy
+      return copy
+    }
+
+    package func tableOverflowMode(_ mode: TableOverflowMode) -> Self {
+      var copy = self
+      copy.tableOverflowMode = mode
       return copy
     }
 
@@ -180,7 +194,12 @@
         coordinator.onViewDetach?(editor)
         editor.onBridgeStateChange = nil
         editor.onBridgeMetrics = nil
+        editor.stopWritingToolsIfActive()
+        editor.cancelTableInteractions()
         editor.onBeforePaste = nil
+        editor.onBeforeRichPaste = nil
+        editor.onDropItems = nil
+        editor.dropIndicatorPosition = nil
         editor.onInterceptKey = nil
         editor.onMarkdownChange = nil
         editor.onMetrics = nil
@@ -203,7 +222,9 @@
       editor.mathRenderer = mathRenderer
       editor.customTheme = theme
       editor.localization = localization
+      editor.inputTraits = inputTraits
       editor.exportStrategy = exportStrategy
+      editor.tableOverflowMode = tableOverflowMode
       editor.onMetrics = metricsHandler
       editor.onAttachmentActivate = attachmentActivateHandler
       editor.onLinkActivate = linkActivateHandler
