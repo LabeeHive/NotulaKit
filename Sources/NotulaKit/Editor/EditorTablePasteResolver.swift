@@ -16,10 +16,11 @@ public enum EditorTablePasteResolver {
       return .insertFragment(fragmentData)
     }
 
-    let text = explicitMarkdown ?? plainText
+    let effectiveMarkdown = explicitMarkdown.flatMap { $0.isEmpty ? nil : $0 }
+    let text = effectiveMarkdown ?? plainText
     let hasPlainText = plainText.map { !$0.isEmpty } ?? false
     let shouldPasteHTML =
-      explicitMarkdown == nil
+      effectiveMarkdown == nil
       && !htmlLines.isEmpty
       && (!hasPlainText || HTMLDecoder.hasRichFormatting(htmlLines))
 
@@ -32,7 +33,7 @@ public enum EditorTablePasteResolver {
       if let htmlRows = extractSingleTableRows(from: htmlLines) {
         return .pasteTableRows(htmlRows, at: pastePosition, hasHeaderRow: false)
       }
-      if let explicitMarkdown, EditorTabularTextParser.isMarkdownPipeTable(explicitMarkdown),
+      if let effectiveMarkdown, EditorTabularTextParser.isMarkdownPipeTable(effectiveMarkdown),
         let plainText, !plainText.isEmpty,
         let tsvRows = trimmedDelimitedRows(from: plainText)
       {
@@ -69,11 +70,14 @@ public enum EditorTablePasteResolver {
     }
     guard nonEmptyLines.count >= 2 else { return nil }
     guard nonEmptyLines[0].block.kind == .tableHeader else { return nil }
-    guard case .tableDelimiter = nonEmptyLines[1].block.kind else { return nil }
+    let quote = nonEmptyLines[0].block.quote
+    guard case .tableDelimiter = nonEmptyLines[1].block.kind,
+      nonEmptyLines[1].block.quote == quote
+    else { return nil }
 
     var rows: [[String]] = [extractCellStrings(from: nonEmptyLines[0])]
     for line in nonEmptyLines.dropFirst(2) {
-      guard line.block.kind == .tableRow else { return nil }
+      guard line.block.kind == .tableRow, line.block.quote == quote else { return nil }
       rows.append(extractCellStrings(from: line))
     }
 

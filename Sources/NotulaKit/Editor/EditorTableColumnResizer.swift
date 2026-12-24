@@ -48,11 +48,13 @@ public final class EditorTableColumnResizer {
       normalizedWidth = nil
     }
     var widths: [CGFloat?]
-    if let existing = previewWidthsByHeaderID[table.headerParagraphID],
+    if layout.hasPreviewTableColumnWidths(forHeaderParagraphID: table.headerParagraphID),
+      let existing = previewWidthsByHeaderID[table.headerParagraphID],
       existing.count == table.columnCount
     {
       widths = existing
     } else {
+      previewWidthsByHeaderID.removeValue(forKey: table.headerParagraphID)
       widths =
         EditorTableOperations.columnWidths(
           in: model, at: TextPosition(paragraph: table.headerParagraphIndex, offset: 0))

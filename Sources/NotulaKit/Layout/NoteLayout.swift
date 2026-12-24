@@ -141,6 +141,7 @@ public final class NoteLayout {
     didSet {
       guard codeFenceDisplayMode != oldValue else { return }
       live.removeAll()
+      resetInteractiveDisplayTracking()
       providerGeneration += 1
       appearanceGeneration += 1
       structureVersion = -1
@@ -174,6 +175,7 @@ public final class NoteLayout {
   private var lastActiveFocusRange: ClosedRange<Int>?
   private var lastInteractiveStructureVersion = -1
   private var lastInteractiveBlockVersion = -1
+  private var lastInteractiveContentVersion = -1
   private var expandedInteractiveParagraphIDs: Set<Int> = []
   private var codeHighlightCache: [Int: CodeBlockCacheEntry] = [:]
   private var displayMathRoles: [ParagraphLayout.DisplayMathRole?] = []
@@ -246,6 +248,7 @@ public final class NoteLayout {
     tableControlGeometryCache.removeAll()
     codeHighlightCache.removeAll()
     live.removeAll()
+    resetInteractiveDisplayTracking()
     providerGeneration += 1
     appearanceGeneration += 1
     blockVersion = -1
@@ -280,10 +283,7 @@ public final class NoteLayout {
       codeFenceRanges.removeAll()
       openingFencePositions.removeAll()
       hoveredHeadingParagraphID = nil
-      lastActiveFocusRange = nil
-      lastInteractiveStructureVersion = -1
-      lastInteractiveBlockVersion = -1
-      expandedInteractiveParagraphIDs.removeAll()
+      resetInteractiveDisplayTracking()
       metricsGenerations.removeAll()
       lastDisplayMathRoles.removeAll()
       structureVersion = -1
@@ -342,9 +342,7 @@ public final class NoteLayout {
       if !collapsedParagraphIDs.isEmpty {
         collapsedParagraphIDs = collapsedParagraphIDs.intersection(ids)
       }
-      if !previewTableColumnWidths.isEmpty {
-        previewTableColumnWidths = previewTableColumnWidths.filter { ids.contains($0.key) }
-      }
+      prunePreviewTableColumnWidths(in: model)
       if !tableControlGeometryCache.isEmpty {
         tableControlGeometryCache = tableControlGeometryCache.filter { ids.contains($0.key) }
       }
@@ -376,6 +374,7 @@ public final class NoteLayout {
         }
       }
       if didRebuildBlockContext || didChangeContent || !changedTableStarts.isEmpty {
+        prunePreviewTableColumnWidths(in: model)
         pruneAndClampTableHorizontalOffsets(in: model)
       }
     }
@@ -442,6 +441,7 @@ public final class NoteLayout {
     let hasSameContext =
       lastInteractiveStructureVersion == model.document.structureVersion
       && lastInteractiveBlockVersion == model.document.blockVersion
+      && lastInteractiveContentVersion == model.document.contentVersion
     let previousFocusRange = hasSameContext ? lastActiveFocusRange : nil
     if hasSameContext, previousFocusRange == nextFocusRange {
       return false
@@ -518,6 +518,7 @@ public final class NoteLayout {
     lastActiveFocusRange = nextFocusRange
     lastInteractiveStructureVersion = model.document.structureVersion
     lastInteractiveBlockVersion = model.document.blockVersion
+    lastInteractiveContentVersion = model.document.contentVersion
 
     guard !candidatePositions.isEmpty else { return false }
 
@@ -537,6 +538,23 @@ public final class NoteLayout {
         expandedInteractiveParagraphIDs.insert(paragraph.id)
       } else {
         expandedInteractiveParagraphIDs.remove(paragraph.id)
+      }
+
+      let isAffectedByMarked =
+        model.marked?.paragraph == position || model.isElidedByMarked(position)
+      if isAffectedByMarked {
+        let liveMatches =
+          live[paragraph.id].map {
+            $0.key.isBlankLineCompact == targetCompact
+              && $0.key.codeFencePresentation == targetFence
+          } ?? false
+        if !liveMatches {
+          live.removeValue(forKey: paragraph.id)
+          metricsGenerations[paragraph.id, default: 0] += 1
+          _ = layout(position)
+          didChange = true
+        }
+        continue
       }
 
       let stampMatches =
@@ -1070,6 +1088,10 @@ public final class NoteLayout {
         tableHorizontalOffsets[id] = maxOffset
       }
     }
+  }
+
+  public func hasPreviewTableColumnWidths(forHeaderParagraphID id: Int) -> Bool {
+    previewTableColumnWidths[id] != nil
   }
 
   public func tableColumnWidths(forTableAt paragraphIndex: Int) -> [CGFloat]? {
@@ -2168,6 +2190,33 @@ public final class NoteLayout {
       end += 1
     }
     return TableBounds(start: start, delimiter: delimiter, end: end)
+  }
+
+  private func resetInteractiveDisplayTracking() {
+    lastActiveFocusRange = nil
+    lastInteractiveStructureVersion = -1
+    lastInteractiveBlockVersion = -1
+    lastInteractiveContentVersion = -1
+    expandedInteractiveParagraphIDs.removeAll()
+  }
+
+  private func prunePreviewTableColumnWidths(in model: EditorModel) {
+    guard !previewTableColumnWidths.isEmpty else { return }
+    let paragraphs = model.document.paragraphs
+    var validHeaderIDs: Set<Int> = []
+    for (position, paragraph) in paragraphs.enumerated()
+    where paragraph.content.block.kind == .tableHeader {
+      if tableBounds(at: position, in: model) != nil {
+        validHeaderIDs.insert(paragraph.id)
+      }
+    }
+    let removedIDs = previewTableColumnWidths.keys.filter { !validHeaderIDs.contains($0) }
+    guard !removedIDs.isEmpty else { return }
+    for id in removedIDs {
+      previewTableColumnWidths.removeValue(forKey: id)
+      tableMemo.removeValue(forKey: id)
+      tableControlGeometryCache.removeValue(forKey: id)
+    }
   }
 
   private func effectiveTableHorizontalOffset(forParagraphAt position: Int) -> CGFloat {

@@ -964,6 +964,22 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     return onMathActivate(target)
   }
 
+  package func shouldDisplayCaret(isFocused: Bool) -> Bool {
+    guard !isReadOnly && isFocused && model.selection == nil && tableCellSelection == nil else {
+      return false
+    }
+    if tableOverflowMode == .scroll, model.isInTable,
+      let geometry = layout.tableControlGeometry(forTableAt: model.caret.paragraph),
+      geometry.maxHorizontalScrollOffset > 0
+    {
+      let frame = caretRect
+      if frame.maxX < geometry.tableFrame.minX || frame.minX > geometry.tableFrame.maxX {
+        return false
+      }
+    }
+    return true
+  }
+
   @discardableResult
   package func toggleHeadingFold(at paragraphIndex: Int) -> Bool {
     guard paragraphIndex >= 0, paragraphIndex < model.document.count else { return false }
@@ -2856,21 +2872,11 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
 
   private func updateCaret() {
     let isFocused = window?.firstResponder === self && window?.isKeyWindow == true
-    let hasVisibleCaret =
-      !isReadOnly && isFocused && model.selection == nil && tableCellSelection == nil
-    guard hasVisibleCaret else {
+    guard shouldDisplayCaret(isFocused: isFocused) else {
       caretLayer.isHidden = true
       return
     }
     let frame = caretRect
-    if tableOverflowMode == .scroll, model.isInTable,
-      let geometry = layout.tableControlGeometry(forTableAt: model.caret.paragraph),
-      geometry.maxHorizontalScrollOffset > 0,
-      frame.maxX < geometry.tableFrame.minX || frame.minX > geometry.tableFrame.maxX
-    {
-      caretLayer.isHidden = true
-      return
-    }
     caretLayer.isHidden = false
     CATransaction.begin()
     CATransaction.setDisableActions(true)

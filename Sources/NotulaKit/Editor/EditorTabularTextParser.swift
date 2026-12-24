@@ -253,6 +253,10 @@ public enum EditorTabularTextParser {
       index = scalars.index(after: index)
     }
 
+    if requiresUniformColumns && isInsideQuotes {
+      return nil
+    }
+
     if !currentFields.isEmpty || !currentField.isEmpty || !isAtFieldStart {
       guard finishRecord() else { return nil }
     }
@@ -347,7 +351,7 @@ public enum EditorTabularTextParser {
   }
 
   private static func isMarkdownTableDelimiterLine(_ line: Substring) -> Bool {
-    guard line.contains("-") else { return false }
+    guard line.contains("|"), line.contains("-") else { return false }
     var content = line
     if content.hasPrefix("|") {
       content = content.dropFirst()

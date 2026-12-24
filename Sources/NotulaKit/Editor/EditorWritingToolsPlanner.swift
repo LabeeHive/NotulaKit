@@ -167,6 +167,13 @@ public enum EditorWritingToolsPlanner {
       lower.paragraph <= upper.paragraph
     else { return false }
 
+    if lower.paragraph == upper.paragraph {
+      let paragraph = model.document.paragraphs[lower.paragraph]
+      let clampedLower = clampedOffset(lower.offset, in: paragraph)
+      let clampedUpper = clampedOffset(upper.offset, in: paragraph)
+      guard clampedLower <= clampedUpper else { return false }
+    }
+
     var isIntersectingTable = false
     for index in lower.paragraph...upper.paragraph {
       let kind = model.document.paragraphs[index].content.block.kind
@@ -180,6 +187,12 @@ public enum EditorWritingToolsPlanner {
 
     if isIntersectingTable {
       if lower.paragraph != upper.paragraph || lines.count != 1 {
+        return false
+      }
+      let paragraph = model.document.paragraphs[lower.paragraph]
+      let clampedLower = clampedOffset(lower.offset, in: paragraph)
+      let clampedUpper = clampedOffset(upper.offset, in: paragraph)
+      if paragraph.content.text[clampedLower..<clampedUpper].contains(TableCellLayout.separator) {
         return false
       }
       let units = lines[0].units
@@ -210,6 +223,9 @@ public enum EditorWritingToolsPlanner {
     let lastParagraph = model.document.paragraphs[upper.paragraph]
     let clampedLower = clampedOffset(lower.offset, in: firstParagraph)
     let clampedUpper = clampedOffset(upper.offset, in: lastParagraph)
+    guard lower.paragraph < upper.paragraph || clampedLower <= clampedUpper else {
+      return ReplacementPlan(operations: [], caretAfter: nil)
+    }
 
     if lower.paragraph == upper.paragraph && lines.count == 1 {
       var updated = firstParagraph.content
