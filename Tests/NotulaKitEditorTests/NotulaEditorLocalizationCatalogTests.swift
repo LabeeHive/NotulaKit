@@ -49,7 +49,7 @@ struct NotulaEditorLocalizationCatalogTests {
     let issues = Self.localizationIssues(in: catalog)
 
     // Assert
-    #expect(catalog.strings.count == 30)
+    #expect(catalog.strings.count == 33)
     #expect(issues.isEmpty)
   }
 
@@ -61,7 +61,7 @@ struct NotulaEditorLocalizationCatalogTests {
     let issues = Self.localizationIssues(in: catalog)
 
     // Assert
-    #expect(catalog.strings.count == 31)
+    #expect(catalog.strings.count == 42)
     #expect(issues.isEmpty)
   }
 
@@ -87,6 +87,31 @@ struct NotulaEditorLocalizationCatalogTests {
 
     // Assert
     #expect(invalidLanguages.isEmpty)
+  }
+
+  @Test func accessibilityFormats_UIKitCatalog_MatchExpectedSpecifierCountInEveryLanguage() throws {
+    // Arrange
+    let catalog = try Self.loadCatalog(relativePath: Self.uiKitCatalogPath)
+    let expectedCounts: [(key: String, count: Int)] = [
+      ("editor.accessibility.headingLevelFormat", 1),
+      ("editor.accessibility.listItemFormat", 2),
+      ("editor.accessibility.tableHeaderCellFormat", 3),
+      ("editor.accessibility.tableCellFormat", 4),
+      ("editor.accessibility.imageFormat", 1),
+    ]
+
+    // Act
+    var failures: [String] = []
+    for item in expectedCounts {
+      let entry = try #require(catalog.strings[item.key])
+      let invalid = Self.languagesWithInvalidSpecifierCount(in: entry, expectedCount: item.count)
+      for language in invalid {
+        failures.append("\(item.key)[\(language)]")
+      }
+    }
+
+    // Assert
+    #expect(failures.isEmpty)
   }
 
   @Test func sharedKeys_AcrossCatalogs_MatchExceptOpenLink() throws {
