@@ -88,6 +88,7 @@ struct NoteView: View {
 ```sh
 caim list    # every task
 caim check   # what CI checks: format, lint, build, tests, the playground's self-test and the iOS builds
+caim ios-test  # NotulaKitEditorTests on the iOS simulator, iOS-only tests included (on demand, not in CI)
 ```
 
 - `Sources/NotulaPlayground` is the macOS playground and self-test harness. It lives inside the SwiftPM package (not exposed as a library product) so it can exercise `NotulaKitAppKit`'s `package`-level API directly without expanding the public API surface; run `caim app` to build `build/NotulaPlayground.app` or `swift run NotulaPlayground` to launch it.

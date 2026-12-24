@@ -35,7 +35,14 @@ timeline.xctimeline
 playground.xcworkspace
 .build/
 .build-*/
-.swiftpm/
+.swiftpm/*
+!.swiftpm/xcode/
+.swiftpm/xcode/*
+!.swiftpm/xcode/xcshareddata/
+.swiftpm/xcode/xcshareddata/*
+!.swiftpm/xcode/xcshareddata/xcschemes/
+.swiftpm/xcode/xcshareddata/xcschemes/*
+!.swiftpm/xcode/xcshareddata/xcschemes/NotulaKitEditorTests-iOS.xcscheme
 
 ### Xcode ###
 *.xcodeproj/*
