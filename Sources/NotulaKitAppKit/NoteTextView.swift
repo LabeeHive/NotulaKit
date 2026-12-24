@@ -174,6 +174,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   private var activeTableColumnResizeDrag: ActiveTableColumnResizeDrag?
   private var activeTableReorderDrag: ActiveTableReorderDrag?
   private var isCommittingTableColumnResize = false
+  private var headingHoverTrackingArea: NSTrackingArea?
   private var activeTableCellSelectionDrag: ActiveTableCellSelectionDrag?
   private var lastCollapsedParagraphIDs: Set<Int> = []
   private var pendingExport: Task<Void, Never>?
@@ -297,6 +298,29 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     set {
       guard layout.tableOverflowMode != newValue else { return }
       layout.tableOverflowMode = newValue
+      relayout()
+    }
+  }
+
+  package var headingFoldControlVisibility: HeadingFoldControlVisibility {
+    get { layout.headingFoldControlVisibility }
+    set {
+      guard layout.headingFoldControlVisibility != newValue else { return }
+      layout.headingFoldControlVisibility = newValue
+      if newValue != .onHoverOrCollapsed {
+        layout.hoveredHeadingParagraphID = nil
+      }
+      updateTrackingAreas()
+      needsDisplay = true
+      window?.invalidateCursorRects(for: self)
+    }
+  }
+
+  package var codeFenceDisplayMode: CodeFenceDisplayMode {
+    get { layout.codeFenceDisplayMode }
+    set {
+      guard layout.codeFenceDisplayMode != newValue else { return }
+      layout.codeFenceDisplayMode = newValue
       relayout()
     }
   }
@@ -586,11 +610,21 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       layout.update(model)
       prepareVisible()
       scheduleExport()
-    } else if layout.collapsedParagraphIDs != lastCollapsedParagraphIDs {
-      lastCollapsedParagraphIDs = layout.collapsedParagraphIDs
-      accessibilityLineCache = nil
-      prepareVisible()
-      window?.invalidateCursorRects(for: self)
+    } else {
+      var didLayoutChange = false
+      if layout.collapsedParagraphIDs != lastCollapsedParagraphIDs {
+        lastCollapsedParagraphIDs = layout.collapsedParagraphIDs
+        didLayoutChange = true
+      }
+      if layout.syncInteractiveDisplay(for: model) {
+        didLayoutChange = true
+      }
+      if didLayoutChange {
+        accessibilityLineCache = nil
+        prepareVisible()
+        resizeToFit()
+        window?.invalidateCursorRects(for: self)
+      }
     }
     needsDisplay = true
     updateCaret()
@@ -664,6 +698,9 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       if let foldRect = layout.headingFoldRect(forParagraph: position) {
         addCursorRect(foldRect, cursor: .pointingHand)
       }
+      if let indicatorRect = layout.headingCollapsedIndicatorRect(forParagraph: position) {
+        addCursorRect(indicatorRect, cursor: .pointingHand)
+      }
     }
     if !isReadOnly {
       for rect in layout.checkboxRects(in: visibleRect) {
@@ -678,6 +715,44 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       }
       addTableControlCursorRects()
     }
+  }
+
+  package override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let existing = headingHoverTrackingArea {
+      removeTrackingArea(existing)
+      headingHoverTrackingArea = nil
+    }
+    guard headingFoldControlVisibility == .onHoverOrCollapsed else { return }
+    let area = NSTrackingArea(
+      rect: .zero,
+      options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+      owner: self,
+      userInfo: nil)
+    addTrackingArea(area)
+    headingHoverTrackingArea = area
+  }
+
+  package override func mouseMoved(with event: NSEvent) {
+    guard headingFoldControlVisibility == .onHoverOrCollapsed else {
+      super.mouseMoved(with: event)
+      return
+    }
+    let point = convert(event.locationInWindow, from: nil)
+    let nextHoveredID = layout.foldableHeadingParagraphID(at: point)
+    guard layout.hoveredHeadingParagraphID != nextHoveredID else { return }
+    layout.hoveredHeadingParagraphID = nextHoveredID
+    needsDisplay = true
+    window?.invalidateCursorRects(for: self)
+  }
+
+  package override func mouseExited(with event: NSEvent) {
+    if layout.hoveredHeadingParagraphID != nil {
+      layout.hoveredHeadingParagraphID = nil
+      needsDisplay = true
+      window?.invalidateCursorRects(for: self)
+    }
+    super.mouseExited(with: event)
   }
 
   // MARK: Mouse
@@ -903,6 +978,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     if tableCellSelection != nil {
       tableCellSelection = nil
     }
+    _ = layout.syncInteractiveDisplay(for: model)
     lastCollapsedParagraphIDs = layout.collapsedParagraphIDs
     accessibilityLineCache = nil
     prepareVisible()
@@ -1855,13 +1931,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
       target = .standard(dark: dark)
     }
-    let current = layout.theme
-    let didChange =
-      target.identifier != current.identifier || target.bodySize != current.bodySize
-      || target.isDark != current.isDark
-    if didChange {
-      layout.setTheme(target)
-    }
+    let didChange = layout.setTheme(target)
     effectiveAppearance.performAsCurrentDrawingAppearance {
       caretLayer.backgroundColor = NSColor.controlAccentColor.cgColor
       dropIndicatorLayer.backgroundColor = NSColor.controlAccentColor.cgColor
@@ -1871,6 +1941,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
 
   private func relayout() {
     layout.update(model)
+    accessibilityLineCache = nil
     prepareVisible()
     needsDisplay = true
     updateCaret()

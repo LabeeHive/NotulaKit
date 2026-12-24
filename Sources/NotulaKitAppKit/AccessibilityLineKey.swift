@@ -11,6 +11,7 @@ struct AccessibilityLineKey: Equatable {
     let fontFamily: String?
     let monospaceFontFamily: String?
     let lineHeightMultiplier: CGFloat
+    let appearanceGeneration: Int
   }
 
   struct ParagraphKey: Equatable {
@@ -335,15 +336,16 @@ extension NoteTextView {
     let isMono: Bool
   }
 
-  private static let headingScales: [CGFloat] = [1.65, 1.38, 1.18, 1.08, 1.0, 0.94]
-
   private func blockTypography(for block: BlockStyle, theme: NoteTheme) -> (
     fontSize: CGFloat, isBold: Bool, isMono: Bool
   ) {
     switch block.kind {
     case .heading(let level):
-      let scale = Self.headingScales[min(max(level, 1), 6) - 1]
-      return (theme.bodySize * scale, true, false)
+      return (
+        theme.resolvedHeadingSize(for: level),
+        theme.resolvedHeadingWeight(for: level).isBold,
+        false
+      )
     case .fence:
       return (theme.bodySize * 0.85, false, true)
     case .code:
@@ -597,7 +599,8 @@ extension NoteTextView {
       bodySize: theme.bodySize,
       fontFamily: theme.fontFamily,
       monospaceFontFamily: theme.monospaceFontFamily,
-      lineHeightMultiplier: theme.lineHeightMultiplier
+      lineHeightMultiplier: theme.lineHeightMultiplier,
+      appearanceGeneration: layout.appearanceGeneration
     )
     let key = AccessibilityLineKey(
       environment: environment,

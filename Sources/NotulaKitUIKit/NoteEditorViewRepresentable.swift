@@ -23,6 +23,8 @@
     private var inputTraits: EditorInputTraits = .default
     private var exportStrategy: EditorExportStrategy = .immediate
     private var tableOverflowMode: TableOverflowMode = .wrap
+    private var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
+    private var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible
     private var metricsHandler: ((EditMetrics) -> Void)?
     private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
     private var linkActivateHandler: ((LinkActivation) -> Bool)?
@@ -94,6 +96,18 @@
     package func tableOverflowMode(_ mode: TableOverflowMode) -> Self {
       var copy = self
       copy.tableOverflowMode = mode
+      return copy
+    }
+
+    package func headingFoldControlVisibility(_ visibility: HeadingFoldControlVisibility) -> Self {
+      var copy = self
+      copy.headingFoldControlVisibility = visibility
+      return copy
+    }
+
+    package func codeFenceDisplayMode(_ mode: CodeFenceDisplayMode) -> Self {
+      var copy = self
+      copy.codeFenceDisplayMode = mode
       return copy
     }
 
@@ -225,6 +239,8 @@
       editor.inputTraits = inputTraits
       editor.exportStrategy = exportStrategy
       editor.tableOverflowMode = tableOverflowMode
+      editor.headingFoldControlVisibility = headingFoldControlVisibility
+      editor.codeFenceDisplayMode = codeFenceDisplayMode
       editor.onMetrics = metricsHandler
       editor.onAttachmentActivate = attachmentActivateHandler
       editor.onLinkActivate = linkActivateHandler

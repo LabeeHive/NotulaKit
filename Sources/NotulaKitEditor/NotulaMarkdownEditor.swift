@@ -28,6 +28,8 @@ public struct NotulaMarkdownEditor: View {
   private var inputTraits: EditorInputTraits = .default
   private var exportStrategy: EditorExportStrategy = .immediate
   private var tableOverflowMode: TableOverflowMode = .wrap
+  private var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
+  private var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible
   private var metricsHandler: ((EditMetrics) -> Void)?
   private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
   private var linkActivateHandler: ((LinkActivation) -> Bool)?
@@ -58,6 +60,8 @@ public struct NotulaMarkdownEditor: View {
       .inputTraits(inputTraits)
       .exportStrategy(exportStrategy)
       .tableOverflowMode(tableOverflowMode)
+      .headingFoldControlVisibility(headingFoldControlVisibility)
+      .codeFenceDisplayMode(codeFenceDisplayMode)
       .onMetrics(metricsHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
@@ -95,6 +99,8 @@ public struct NotulaMarkdownEditor: View {
       .inputTraits(inputTraits)
       .exportStrategy(exportStrategy)
       .tableOverflowMode(tableOverflowMode)
+      .headingFoldControlVisibility(headingFoldControlVisibility)
+      .codeFenceDisplayMode(codeFenceDisplayMode)
       .onMetrics(metricsHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
@@ -194,6 +200,18 @@ public struct NotulaMarkdownEditor: View {
   public func tableOverflowMode(_ mode: TableOverflowMode) -> Self {
     var copy = self
     copy.tableOverflowMode = mode
+    return copy
+  }
+
+  public func headingFoldControlVisibility(_ visibility: HeadingFoldControlVisibility) -> Self {
+    var copy = self
+    copy.headingFoldControlVisibility = visibility
+    return copy
+  }
+
+  public func codeFenceDisplayMode(_ mode: CodeFenceDisplayMode) -> Self {
+    var copy = self
+    copy.codeFenceDisplayMode = mode
     return copy
   }
 

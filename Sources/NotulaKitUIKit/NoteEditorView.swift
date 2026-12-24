@@ -63,6 +63,7 @@
       let marked: MarkedText?
       let themeIdentifier: Int
       let bodySize: CGFloat
+      let appearanceGeneration: Int
     }
 
     private struct AccessibilityFontStyleKey: Hashable {
@@ -215,6 +216,9 @@
       gesture.delegate = self
       return gesture
     }()
+    private lazy var headingHoverGesture: UIHoverGestureRecognizer = {
+      UIHoverGestureRecognizer(target: self, action: #selector(didHoverHeadingControl(_:)))
+    }()
     private var textInteraction: UITextInteraction?
     private lazy var editMenuInteraction = UIEditMenuInteraction(delegate: self)
 
@@ -308,6 +312,28 @@
       set {
         guard layout.tableOverflowMode != newValue else { return }
         layout.tableOverflowMode = newValue
+        relayout()
+      }
+    }
+
+    package var headingFoldControlVisibility: HeadingFoldControlVisibility {
+      get { layout.headingFoldControlVisibility }
+      set {
+        guard layout.headingFoldControlVisibility != newValue else { return }
+        layout.headingFoldControlVisibility = newValue
+        headingHoverGesture.isEnabled = (newValue == .onHoverOrCollapsed)
+        if newValue != .onHoverOrCollapsed {
+          layout.hoveredHeadingParagraphID = nil
+        }
+        render()
+      }
+    }
+
+    package var codeFenceDisplayMode: CodeFenceDisplayMode {
+      get { layout.codeFenceDisplayMode }
+      set {
+        guard layout.codeFenceDisplayMode != newValue else { return }
+        layout.codeFenceDisplayMode = newValue
         relayout()
       }
     }
@@ -550,6 +576,8 @@
       addGestureRecognizer(interactiveTapGesture)
       addGestureRecognizer(attachmentResizePanGesture)
       addGestureRecognizer(tableInteractionPanGesture)
+      headingHoverGesture.isEnabled = (headingFoldControlVisibility == .onHoverOrCollapsed)
+      addGestureRecognizer(headingHoverGesture)
       addInteraction(editMenuInteraction)
       addInteraction(UIDropInteraction(delegate: self))
       installWritingToolsCoordinatorIfAvailable()
@@ -969,6 +997,7 @@
         atParagraphIndex: paragraphIndex, visibleRect: viewportVisibleRect)
       guard layout.collapsedParagraphIDs != before else { return false }
       storedTableCellSelection = nil
+      _ = layout.syncInteractiveDisplay(for: model)
       prepareVisible()
       render()
       updateCaret()
@@ -3204,6 +3233,28 @@
       textInteraction = interaction
     }
 
+    @objc private func didHoverHeadingControl(_ gesture: UIHoverGestureRecognizer) {
+      guard headingFoldControlVisibility == .onHoverOrCollapsed else {
+        if layout.hoveredHeadingParagraphID != nil {
+          layout.hoveredHeadingParagraphID = nil
+          render()
+        }
+        return
+      }
+      let nextHoveredID: Int?
+      switch gesture.state {
+      case .began, .changed:
+        nextHoveredID = layout.foldableHeadingParagraphID(at: gesture.location(in: self))
+      case .ended, .cancelled, .failed:
+        nextHoveredID = nil
+      default:
+        return
+      }
+      guard layout.hoveredHeadingParagraphID != nextHoveredID else { return }
+      layout.hoveredHeadingParagraphID = nextHoveredID
+      render()
+    }
+
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
       let point = gesture.location(in: self)
       let hadMarkedText = model.marked != nil
@@ -3322,14 +3373,7 @@
           for: 17, compatibleWith: traitCollection)
         target = .standard(dark: isDark, bodySize: bodySize)
       }
-      let current = layout.theme
-      let didChange =
-        target.identifier != current.identifier || target.bodySize != current.bodySize
-        || target.isDark != current.isDark
-      if didChange {
-        layout.setTheme(target)
-      }
-      return didChange
+      return layout.setTheme(target)
     }
 
     // MARK: Positions
@@ -3928,8 +3972,6 @@
 
     // MARK: - NoteEditorView
 
-    private static let accessibilityHeadingScales: [CGFloat] = [1.65, 1.38, 1.18, 1.08, 1.0, 0.94]
-
     package func buildAccessibilityCustomRotors() -> [UIAccessibilityCustomRotor] {
       let mappings: [(UIAccessibilityCustomRotor.SystemRotorType, EditorAccessibilityRotorKind)] = [
         (.heading, .headings),
@@ -4047,7 +4089,8 @@
         revision: model.revision,
         marked: model.marked,
         themeIdentifier: theme.identifier,
-        bodySize: theme.bodySize
+        bodySize: theme.bodySize,
+        appearanceGeneration: layout.appearanceGeneration
       )
       if let cached = accessibilityAttributedValueCache, cached.key == cacheKey {
         return cached.value
@@ -4402,8 +4445,11 @@
     ) {
       switch block.kind {
       case .heading(let level):
-        let scale = Self.accessibilityHeadingScales[min(max(level, 1), 6) - 1]
-        return (theme.bodySize * scale, true, false)
+        return (
+          theme.resolvedHeadingSize(for: level),
+          theme.resolvedHeadingWeight(for: level).isBold,
+          false
+        )
       case .fence:
         return (theme.bodySize * 0.85, false, true)
       case .code:
