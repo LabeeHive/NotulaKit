@@ -172,6 +172,7 @@
     private var lastMarkdown: String
     private var defaultAccessibilityLabel: String?
     private var defaultAccessibilityHint: String?
+    private var localizedFallbackAccessibilityHint: String?
     private var isInsideEdit = false
     private var pendingExport: Task<Void, Never>?
     private var exportedRevision = 0
@@ -335,6 +336,16 @@
         guard layout.codeFenceDisplayMode != newValue else { return }
         layout.codeFenceDisplayMode = newValue
         relayout()
+      }
+    }
+
+    package var placeholder: String? {
+      get { layout.placeholder }
+      set {
+        guard layout.placeholder != newValue else { return }
+        layout.placeholder = newValue
+        syncPlaceholderAccessibilityHint()
+        render()
       }
     }
 
@@ -2142,6 +2153,7 @@
     }
 
     private func render() {
+      syncPlaceholderAccessibilityHint()
       let visible = visibleContentRect.intersection(CGRect(origin: .zero, size: contentSize))
       renderedBounds = bounds
       CATransaction.begin()
@@ -3473,7 +3485,7 @@
         fallback: String(
           localized: "editor.accessibility.label", defaultValue: "Note", bundle: .module)
       )
-      let hint = localization.resolve(
+      localizedFallbackAccessibilityHint = localization.resolve(
         key: "editor.accessibility.hint",
         defaultValue: "Editable text area",
         fallback: String(
@@ -3482,12 +3494,22 @@
       )
       if accessibilityLabel == nil || accessibilityLabel == defaultAccessibilityLabel {
         accessibilityLabel = label
+        defaultAccessibilityLabel = label
       }
+      syncPlaceholderAccessibilityHint()
+    }
+
+    private func syncPlaceholderAccessibilityHint() {
+      let desiredHint =
+        layout.isShowingPlaceholder
+        ? (placeholder.flatMap { $0.isEmpty ? nil : $0 } ?? localizedFallbackAccessibilityHint)
+        : localizedFallbackAccessibilityHint
       if accessibilityHint == nil || accessibilityHint == defaultAccessibilityHint {
-        accessibilityHint = hint
+        if accessibilityHint != desiredHint {
+          accessibilityHint = desiredHint
+        }
+        defaultAccessibilityHint = desiredHint
       }
-      defaultAccessibilityLabel = label
-      defaultAccessibilityHint = hint
     }
 
     private func pasteboardMarkdown() -> String? {

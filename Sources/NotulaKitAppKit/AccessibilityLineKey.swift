@@ -53,6 +53,9 @@ extension NoteTextView {
       )
   }
   package override func accessibilityValue() -> Any? { model.plainText() }
+  package override func accessibilityPlaceholderValue() -> String? {
+    layout.isShowingPlaceholder ? placeholder : nil
+  }
   package override func accessibilityNumberOfCharacters() -> Int { model.linearLength }
   package override func isAccessibilityEnabled() -> Bool { true }
 

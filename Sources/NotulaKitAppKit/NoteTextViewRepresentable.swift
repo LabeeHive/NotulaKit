@@ -32,6 +32,7 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
   private var tableOverflowMode: TableOverflowMode = .wrap
   private var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
   private var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible
+  private var placeholderText: String?
   private var metricsHandler: ((EditMetrics) -> Void)?
   private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
   private var linkActivateHandler: ((LinkActivation) -> Bool)?
@@ -115,6 +116,12 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
   package func codeFenceDisplayMode(_ mode: CodeFenceDisplayMode) -> Self {
     var copy = self
     copy.codeFenceDisplayMode = mode
+    return copy
+  }
+
+  package func placeholder(_ text: String?) -> Self {
+    var copy = self
+    copy.placeholderText = text
     return copy
   }
 
@@ -251,6 +258,7 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
     editor.tableOverflowMode = tableOverflowMode
     editor.headingFoldControlVisibility = headingFoldControlVisibility
     editor.codeFenceDisplayMode = codeFenceDisplayMode
+    editor.placeholder = placeholderText
     editor.onMetrics = metricsHandler
     editor.onAttachmentActivate = attachmentActivateHandler
     editor.onLinkActivate = linkActivateHandler

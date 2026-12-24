@@ -147,6 +147,23 @@ public final class NoteLayout {
       structureVersion = -1
     }
   }
+  public var placeholder: String? {
+    didSet {
+      guard placeholder != oldValue else { return }
+      cachedPlaceholderLayout = nil
+      if let model, model.document.count == 1, model.document.paragraphs[0].content.isEmpty {
+        live.removeValue(forKey: model.document.paragraphs[0].id)
+        structureVersion = -1
+      }
+    }
+  }
+  public var isShowingPlaceholder: Bool {
+    guard let text = placeholder, !text.isEmpty, let model, model.marked == nil,
+      model.document.count == 1
+    else { return false }
+    let first = model.document.paragraphs[0].content
+    return first.isEmpty && first.block == .paragraph
+  }
   public private(set) var appearanceGeneration = 0
   public var padding: CGFloat {
     let gutter = min(theme.horizontalPadding, max(0, (width - 40) / 2))
@@ -186,6 +203,7 @@ public final class NoteLayout {
     [Int: (key: TableControlGeometryCacheKey, geometry: EditorTableControlGeometry)] = [:]
   private var tableHorizontalOffsets: [Int: CGFloat] = [:]
   private var previewTableColumnWidths: [Int: [CGFloat?]] = [:]
+  private var cachedPlaceholderLayout: (text: String, width: CGFloat, layout: ParagraphLayout)?
   private var metricsGenerations: [Int: Int] = [:]
   private var heightGeneration = 0
   private var providerGeneration = 0
@@ -232,6 +250,7 @@ public final class NoteLayout {
     width = value
     tableMemo.removeAll()
     tableControlGeometryCache.removeAll()
+    cachedPlaceholderLayout = nil
     structureVersion = -1
     if let model {
       pruneAndClampTableHorizontalOffsets(in: model)
@@ -247,6 +266,7 @@ public final class NoteLayout {
     tableMemo.removeAll()
     tableControlGeometryCache.removeAll()
     codeHighlightCache.removeAll()
+    cachedPlaceholderLayout = nil
     live.removeAll()
     resetInteractiveDisplayTracking()
     providerGeneration += 1
@@ -1504,6 +1524,7 @@ public final class NoteLayout {
         fullWidth: width - padding * 2, horizontalScrollOffset: scrollX)
       drawHeadingFoldDecorations(forParagraph: position, in: context)
     }
+    drawPlaceholderIfNeeded(in: context, rect: rect)
   }
 
   public func headingFoldRect(forParagraph index: Int) -> CGRect? {
@@ -1705,6 +1726,43 @@ public final class NoteLayout {
     let lineTop = top(of: index) + firstLine.top
     let y = lineTop + round((firstLine.height - controlSize) / 2)
     return CGRect(x: x, y: y, width: controlSize, height: controlSize)
+  }
+
+  private func drawPlaceholderIfNeeded(in context: CGContext, rect: CGRect) {
+    guard isShowingPlaceholder, let text = placeholder else { return }
+    let availableWidth = max(1, width - padding * 2)
+    let originY = top(of: 0)
+    let placeholderLayout: ParagraphLayout
+    if let cached = cachedPlaceholderLayout,
+      cached.text == text,
+      cached.width == availableWidth
+    {
+      placeholderLayout = cached.layout
+    } else {
+      var placeholderTheme = theme
+      placeholderTheme.textColor = theme.secondaryColor
+      let units = Array(text.utf16)
+      let built = ParagraphLayout(
+        units: units,
+        content: LineContent(text: units),
+        marked: nil,
+        width: availableWidth,
+        theme: placeholderTheme,
+        fonts: fonts,
+        codeHighlighter: nil,
+        attachmentProvider: nil
+      )
+      cachedPlaceholderLayout = (text: text, width: availableWidth, layout: built)
+      placeholderLayout = built
+    }
+    let placeholderRect = CGRect(
+      x: padding, y: originY, width: availableWidth, height: placeholderLayout.height)
+    guard placeholderRect.intersects(rect) else { return }
+    placeholderLayout.draw(
+      in: context,
+      origin: CGPoint(x: padding, y: originY),
+      fullWidth: availableWidth,
+      horizontalScrollOffset: 0)
   }
 
   private func drawHeadingFoldDecorations(forParagraph position: Int, in context: CGContext) {
@@ -2361,6 +2419,9 @@ public final class NoteLayout {
       return false
     }
     if model.marked?.paragraph == position {
+      return false
+    }
+    if position == 0, isShowingPlaceholder {
       return false
     }
     switch theme.blankLineDisplayMode {

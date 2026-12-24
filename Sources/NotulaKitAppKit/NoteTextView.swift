@@ -325,6 +325,15 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     }
   }
 
+  package var placeholder: String? {
+    get { layout.placeholder }
+    set {
+      guard layout.placeholder != newValue else { return }
+      layout.placeholder = newValue
+      needsDisplay = true
+    }
+  }
+
   package init(
     markdown: String,
     attachmentAdapters: [any AttachmentSyntaxAdapterProtocol] = []

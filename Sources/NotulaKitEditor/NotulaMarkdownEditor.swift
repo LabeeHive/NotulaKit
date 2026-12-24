@@ -30,6 +30,7 @@ public struct NotulaMarkdownEditor: View {
   private var tableOverflowMode: TableOverflowMode = .wrap
   private var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
   private var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible
+  private var placeholderText: String?
   private var metricsHandler: ((EditMetrics) -> Void)?
   private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
   private var linkActivateHandler: ((LinkActivation) -> Bool)?
@@ -62,6 +63,7 @@ public struct NotulaMarkdownEditor: View {
       .tableOverflowMode(tableOverflowMode)
       .headingFoldControlVisibility(headingFoldControlVisibility)
       .codeFenceDisplayMode(codeFenceDisplayMode)
+      .placeholder(placeholderText)
       .onMetrics(metricsHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
@@ -101,6 +103,7 @@ public struct NotulaMarkdownEditor: View {
       .tableOverflowMode(tableOverflowMode)
       .headingFoldControlVisibility(headingFoldControlVisibility)
       .codeFenceDisplayMode(codeFenceDisplayMode)
+      .placeholder(placeholderText)
       .onMetrics(metricsHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
@@ -212,6 +215,12 @@ public struct NotulaMarkdownEditor: View {
   public func codeFenceDisplayMode(_ mode: CodeFenceDisplayMode) -> Self {
     var copy = self
     copy.codeFenceDisplayMode = mode
+    return copy
+  }
+
+  public func placeholder(_ text: String?) -> Self {
+    var copy = self
+    copy.placeholderText = text
     return copy
   }
 
