@@ -59,6 +59,11 @@ public struct EditorCompletionProxy {
     if match.anchor.documentID != session.documentID { return .rejected(.inactiveDocument) }
     if match.anchor.revision != model.revision { return .rejected(.staleRevision) }
     if model.document.indexOf(match.anchor.paragraphID) < 0 { return .rejected(.invalidRange) }
+    if let rejection = EditorInsertionCoordinator.preflightRejection(
+      for: payload, at: match.anchor, in: model, adapters: host.attachmentAdapters)
+    {
+      return .rejected(rejection)
+    }
 
     var outcome: EditorCommandOutcome = .rejected(.noChange)
     host.performEdit {

@@ -194,7 +194,7 @@ public final class NotulaEditorSession {
     guard let host else { return nil }
     guard host.isAlive else {
       detachHost(host)
-      return nil
+      return self.host?.isAlive == true ? self.host : nil
     }
     return host
   }
