@@ -149,6 +149,27 @@
     package var onBeforePaste: ((String?, TextPosition) -> Bool)?
     package var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)?
     package var onDropItems: (([EditorDropItem], TextPosition) -> Bool)?
+    package var onDirectBeforePaste: ((String?, EditorInsertionAnchor) -> Bool)?
+    package var onDirectBeforeRichPaste: ((EditorPastePayload) -> Bool)?
+    package var onDirectDrop: ((EditorDropPayload) -> Bool)?
+    package var hasDropHandler: Bool { onDropItems != nil || onDirectDrop != nil }
+    package var tabularPasteMode: EditorTabularPasteMode = .automatic
+    package var allowsTableColumnResize = false {
+      didSet {
+        guard allowsTableColumnResize != oldValue else { return }
+        if !allowsTableColumnResize {
+          var hadResize = tableColumnResizer.hasActivePreview
+          if case .columnResize = activeTableInteraction {
+            activeTableInteraction = nil
+            hadResize = true
+          }
+          cancelAllTableColumnPreviews()
+          if hadResize {
+            refreshAfterTableControlChange()
+          }
+        }
+      }
+    }
     package var dropIndicatorPosition: TextPosition? {
       didSet {
         guard dropIndicatorPosition != oldValue else { return }
@@ -169,9 +190,11 @@
         }
       }
     }
+    var pasteboard: UIPasteboard = .general
     private var lastMarkdown: String
     private var defaultAccessibilityLabel: String?
     private var defaultAccessibilityHint: String?
+    private var localizedFallbackAccessibilityHint: String?
     private var isInsideEdit = false
     private var pendingExport: Task<Void, Never>?
     private var exportedRevision = 0
@@ -335,6 +358,23 @@
         guard layout.codeFenceDisplayMode != newValue else { return }
         layout.codeFenceDisplayMode = newValue
         relayout()
+      }
+    }
+
+    package var placeholder: String? {
+      get { layout.placeholder }
+      set {
+        guard layout.placeholder != newValue else { return }
+        layout.placeholder = newValue
+        syncPlaceholderAccessibilityHint()
+        if model.document.count == 1, model.document.paragraphs[0].content.isEmpty {
+          relayout()
+          setNeedsLayout()
+          setNeedsDisplay()
+          updateCaret()
+        } else {
+          render()
+        }
       }
     }
 
@@ -1026,13 +1066,15 @@
       case #selector(paste(_:)):
         return !isReadOnly
           && model.marked == nil
-          && (UIPasteboard.general.hasStrings
-            || UIPasteboard.general.contains(pasteboardTypes: [
+          && (pasteboard.hasStrings
+            || pasteboard.contains(pasteboardTypes: [
               Self.fragmentPasteboardType, Self.markdownPasteboardType,
               Self.legacyMarkdownPasteboardType, UTType.html.identifier,
             ])
-            || (onBeforeRichPaste != nil && hasInterceptablePasteContent(in: UIPasteboard.general))
-            || (onBeforePaste != nil && !UIPasteboard.general.types.isEmpty))
+            || ((onBeforeRichPaste != nil || onDirectBeforeRichPaste != nil)
+              && hasInterceptablePasteContent(in: pasteboard))
+            || ((onBeforePaste != nil || onDirectBeforePaste != nil)
+              && !pasteboard.types.isEmpty))
       case #selector(selectAll(_:)):
         return model.linearLength > 0
       case #selector(select(_:)):
@@ -1049,7 +1091,7 @@
       case #selector(editLinkCommand):
         return !isReadOnly && model.marked == nil && onRequestLink != nil
       case #selector(pasteAsPlainTextCommand), #selector(pasteAsPlainText(_:)):
-        return !isReadOnly && model.marked == nil && UIPasteboard.general.hasStrings
+        return !isReadOnly && model.marked == nil && pasteboard.hasStrings
       case #selector(openLinkCommand):
         return model.marked == nil && (isReadOnly || model.selection == nil)
           && (model.linkActivation(at: model.caret) != nil
@@ -1066,14 +1108,14 @@
       if let cellSelection = storedTableCellSelection,
         let tableItem = tableCellSelectionPasteboardItem(for: cellSelection)
       {
-        UIPasteboard.general.setItems([tableItem])
+        pasteboard.setItems([tableItem])
         return
       }
       guard let plainText = model.selectedPlainText(), let markdown = model.selectedMarkdown()
       else {
         return
       }
-      UIPasteboard.general.setItems([pasteboardItem(plainText: plainText, markdown: markdown)])
+      pasteboard.setItems([pasteboardItem(plainText: plainText, markdown: markdown)])
     }
 
     func pasteboardItem(plainText: String, markdown: String) -> [String: Any] {
@@ -1095,14 +1137,14 @@
       if let cellSelection = storedTableCellSelection,
         let tableItem = tableCellSelectionPasteboardItem(for: cellSelection)
       {
-        UIPasteboard.general.setItems([tableItem])
+        pasteboard.setItems([tableItem])
         clearSelectedTableCells(cellSelection)
         return
       }
       guard let plainText = model.selectedPlainText(),
         let markdown = model.selectedMarkdown()
       else { return }
-      UIPasteboard.general.setItems([pasteboardItem(plainText: plainText, markdown: markdown)])
+      pasteboard.setItems([pasteboardItem(plainText: plainText, markdown: markdown)])
       inputDelegate?.textWillChange(self)
       inputDelegate?.selectionWillChange(self)
       edit { _ = model.cut() }
@@ -1120,19 +1162,33 @@
           column: $0.columnRange.lowerBound)
       }
       let effectivePastePosition = pastePosition ?? model.caret
-      if let onBeforeRichPaste,
-        onBeforeRichPaste(
-          extractRawPasteContent(from: UIPasteboard.general), effectivePastePosition)
+      let rawPasteContent: EditorRawPasteContent? =
+        (onBeforeRichPaste != nil || onDirectBeforeRichPaste != nil)
+        ? extractRawPasteContent(from: pasteboard) : nil
+      if let onBeforeRichPaste, let rawPasteContent,
+        onBeforeRichPaste(rawPasteContent, effectivePastePosition)
       {
         return
       }
-      let fragmentData = UIPasteboard.general.data(forPasteboardType: Self.fragmentPasteboardType)
+      if let onDirectBeforeRichPaste, let rawPasteContent {
+        let anchor = capturePasteAnchor(at: effectivePastePosition)
+        if onDirectBeforeRichPaste(rawPasteContent.payload(anchor: anchor)) {
+          return
+        }
+      }
+      let fragmentData = pasteboard.data(forPasteboardType: Self.fragmentPasteboardType)
       let hasValidFragment = fragmentData.flatMap(RichTextFragment.init(data:)) != nil
       let explicitMarkdown = pasteboardMarkdown()
-      let plainText = UIPasteboard.general.string
+      let plainText = pasteboard.string
       let text = explicitMarkdown ?? plainText
       if let onBeforePaste, onBeforePaste(text, effectivePastePosition) {
         return
+      }
+      if let onDirectBeforePaste {
+        let anchor = capturePasteAnchor(at: effectivePastePosition)
+        if onDirectBeforePaste(text, anchor) {
+          return
+        }
       }
       let htmlLines = pasteboardHTML().map { HTMLDecoder().decode($0) } ?? []
       let isInsideTable = pastePosition != nil || model.isInTable
@@ -1143,14 +1199,19 @@
         plainText: plainText,
         htmlLines: htmlLines,
         isInsideTable: isInsideTable,
-        pastePosition: pastePosition)
+        pastePosition: pastePosition,
+        tabularPasteMode: tabularPasteMode)
       guard resolution != .none else { return }
       inputDelegate?.textWillChange(self)
       inputDelegate?.selectionWillChange(self)
       edit {
         switch resolution {
         case .insertFragment(let data):
-          _ = model.insertFragmentData(data)
+          performNonTabularPasteIntoSelectedCells(
+            cellSelectionBeforePaste, pastePosition: pastePosition
+          ) {
+            _ = model.insertFragmentData(data)
+          }
         case .pasteTableRows(let rows, let targetPosition, let hasHeaderRow):
           let outcome = EditorTableOperations.paste(
             rows,
@@ -1166,10 +1227,18 @@
             model.insertMarkdown(fallbackText)
           }
         case .insertDecodedLines(let lines):
-          _ = model.insertDecodedLines(lines)
+          performNonTabularPasteIntoSelectedCells(
+            cellSelectionBeforePaste, pastePosition: pastePosition
+          ) {
+            _ = model.insertDecodedLines(lines)
+          }
         case .insertText(let insertText):
-          if !model.insertAttachment(insertText, adapters: attachmentAdapters) {
-            model.insertMarkdown(insertText)
+          performNonTabularPasteIntoSelectedCells(
+            cellSelectionBeforePaste, pastePosition: pastePosition
+          ) {
+            if !model.insertAttachment(insertText, adapters: attachmentAdapters) {
+              model.insertMarkdown(insertText)
+            }
           }
         case .none:
           break
@@ -1181,10 +1250,23 @@
 
     @objc public func pasteAsPlainText(_ sender: Any?) {
       guard !isReadOnly, model.marked == nil else { return }
-      guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
+      guard let text = pasteboard.string, !text.isEmpty else { return }
+      let cellSelectionBeforePaste = storedTableCellSelection
+      let pastePosition = cellSelectionBeforePaste.flatMap {
+        tableCellStartPosition(
+          tableStartParagraph: $0.tableStartParagraph,
+          row: $0.rowRange.lowerBound,
+          column: $0.columnRange.lowerBound)
+      }
       inputDelegate?.textWillChange(self)
       inputDelegate?.selectionWillChange(self)
-      edit { model.insertPlainText(text) }
+      edit {
+        performNonTabularPasteIntoSelectedCells(
+          cellSelectionBeforePaste, pastePosition: pastePosition
+        ) {
+          model.insertPlainText(text)
+        }
+      }
       inputDelegate?.selectionDidChange(self)
       inputDelegate?.textDidChange(self)
       notifyAccessibilitySelectionChanged()
@@ -1292,6 +1374,24 @@
         otherGestureRecognizer !== tableInteractionPanGesture
       else { return false }
       return isInteractiveTableControlTap(at: gestureRecognizer.location(in: self))
+    }
+
+    func shouldBeginTableInteractionPan(for gesture: UIPanGestureRecognizer) -> Bool {
+      let point = tableInteractionStartPoint(for: gesture)
+      if !isReadOnly, model.marked == nil, let hit = layout.tableControlHit(at: point) {
+        switch hit {
+        case .columnResizeBoundary:
+          guard allowsTableColumnResize else { break }
+          let velocity = gesture.velocity(in: self)
+          return abs(velocity.x) > abs(velocity.y)
+        case .rowHandle(let tableStartParagraph, _),
+          .columnHandle(let tableStartParagraph, _):
+          return isActiveTableControl(tableStartParagraph)
+        case .addRow, .addColumn:
+          break
+        }
+      }
+      return horizontalScrollTableStart(for: gesture, at: point) != nil
     }
 
     public func editMenuInteraction(
@@ -1611,7 +1711,7 @@
       }
       var trailingElements: [UIMenuElement] = []
       if !isReadOnly {
-        if UIPasteboard.general.hasStrings {
+        if pasteboard.hasStrings {
           let pastePlainAction = UIAction(
             title: localization.resolve(
               key: "editor.menu.pasteAsPlainText",
@@ -2142,6 +2242,7 @@
     }
 
     private func render() {
+      syncPlaceholderAccessibilityHint()
       let visible = visibleContentRect.intersection(CGRect(origin: .zero, size: contentSize))
       renderedBounds = bounds
       CATransaction.begin()
@@ -2749,23 +2850,6 @@
       }
     }
 
-    private func shouldBeginTableInteractionPan(for gesture: UIPanGestureRecognizer) -> Bool {
-      let point = gesture.location(in: self)
-      if !isReadOnly, model.marked == nil, let hit = layout.tableControlHit(at: point) {
-        switch hit {
-        case .columnResizeBoundary:
-          let velocity = gesture.velocity(in: self)
-          return abs(velocity.x) > abs(velocity.y)
-        case .rowHandle(let tableStartParagraph, _),
-          .columnHandle(let tableStartParagraph, _):
-          return isActiveTableControl(tableStartParagraph)
-        case .addRow, .addColumn:
-          break
-        }
-      }
-      return horizontalScrollTableStart(for: gesture, at: point) != nil
-    }
-
     private func tableStartParagraph(at point: CGPoint) -> Int? {
       guard layout.count > 0, model.document.count > 0 else { return nil }
       let candidate = layout.paragraphIndex(atY: point.y)
@@ -2836,7 +2920,7 @@
       let point = gesture.location(in: self)
       switch gesture.state {
       case .began:
-        beginTableInteraction(at: point)
+        beginTableInteraction(at: tableInteractionStartPoint(for: gesture))
       case .changed:
         updateTableInteraction(to: point, gesture: gesture)
       case .ended:
@@ -2848,10 +2932,51 @@
       }
     }
 
+    private func tableInteractionStartPoint(for gesture: UIPanGestureRecognizer) -> CGPoint {
+      let location = gesture.location(in: self)
+      let translation = gesture.translation(in: self)
+      return CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+    }
+
+    private func performNonTabularPasteIntoSelectedCells(
+      _ selection: EditorTableCellSelection?,
+      pastePosition: TextPosition?,
+      insert: () -> Void
+    ) {
+      let didClearCells: Bool
+      if let selection {
+        didClearCells =
+          EditorTableOperations.clearCellRect(
+            in: model,
+            tableStartParagraph: selection.tableStartParagraph,
+            rowRange: selection.rowRange,
+            columnRange: selection.columnRange,
+            isReadOnly: isReadOnly
+          ).isApplied
+        let targetPosition =
+          tableCellStartPosition(
+            tableStartParagraph: selection.tableStartParagraph,
+            row: selection.rowRange.lowerBound,
+            column: selection.columnRange.lowerBound
+          ) ?? pastePosition
+        if let targetPosition {
+          model.setCaret(model.clamped(targetPosition))
+        }
+      } else {
+        didClearCells = false
+      }
+      let revisionBeforeInsert = model.revision
+      insert()
+      if didClearCells, model.revision != revisionBeforeInsert {
+        model.history.mergeLastTwo()
+      }
+    }
+
     private func beginTableInteraction(at point: CGPoint) {
       if !isReadOnly, model.marked == nil, let hit = layout.tableControlHit(at: point) {
         switch hit {
         case .columnResizeBoundary(let tableStartParagraph, let columnIndex):
+          guard allowsTableColumnResize else { break }
           beginTableColumnResize(
             tableStartParagraph: tableStartParagraph, columnIndex: columnIndex, at: point)
           return
@@ -2891,16 +3016,19 @@
         columnIndex >= 0, columnIndex < geometry.columnCount
       else { return }
       flushExport()
+      let explicitWidths = EditorTableOperations.columnWidths(
+        in: model, at: TextPosition(paragraph: geometry.tableStartParagraph, offset: 0))
+      let existingWidth = explicitWidths.flatMap { columnIndex < $0.count ? $0[columnIndex] : nil }
       let columnWidths = layout.tableColumnWidths(forTableAt: geometry.tableStartParagraph)
       let minWidth = CGFloat(BlockStyle.minimumTableColumnWidth)
       let maxWidth = CGFloat(BlockStyle.maximumTableColumnWidth)
-      let rawInitialWidth: CGFloat
+      let measuredWidth: CGFloat
       if let columnWidths, columnIndex < columnWidths.count {
-        rawInitialWidth = columnWidths[columnIndex]
+        measuredWidth = columnWidths[columnIndex]
       } else {
-        rawInitialWidth = minWidth
+        measuredWidth = minWidth
       }
-      let initialWidth = max(minWidth, min(rawInitialWidth, maxWidth))
+      let initialWidth = max(minWidth, min(existingWidth ?? measuredWidth, maxWidth))
       activeTableInteraction = .columnResize(
         ActiveTableColumnResizeDrag(
           tableStartParagraph: geometry.tableStartParagraph,
@@ -2997,6 +3125,10 @@
           onBridgeStateChange?()
           return
         }
+        if !isApplyingWritingTools {
+          stopWritingToolsIfActive()
+        }
+        storedTableCellSelection = nil
         let outcome = tableColumnResizer.commitColumnWidth(
           drag.currentWidth,
           atColumn: drag.columnIndex,
@@ -3418,15 +3550,20 @@
       }
       switch exportStrategy {
       case .immediate:
+        pendingExport?.cancel()
+        pendingExport = nil
         guard exportedRevision != model.revision else { return 0 }
         exportedRevision = model.revision
         return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
       case .debounced(let duration):
         if duration <= .zero {
+          pendingExport?.cancel()
+          pendingExport = nil
           guard exportedRevision != model.revision else { return 0 }
           exportedRevision = model.revision
           return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
         }
+        guard exportedRevision != model.revision else { return 0 }
         exportedRevision = model.revision
         pendingExport?.cancel()
         pendingExport = Task { @MainActor [weak self] in
@@ -3461,6 +3598,13 @@
       return exportMilliseconds
     }
 
+    private func capturePasteAnchor(at position: TextPosition) -> EditorInsertionAnchor {
+      let explicitPosition: TextPosition? =
+        (model.selection != nil && model.caret == position) ? nil : position
+      return EditorInsertionCoordinator.capture(
+        from: model, documentID: bridgeDocumentID, at: explicitPosition)
+    }
+
     private func notifyMetrics() {
       onMetrics?(metrics)
       onBridgeMetrics?(metrics)
@@ -3473,7 +3617,7 @@
         fallback: String(
           localized: "editor.accessibility.label", defaultValue: "Note", bundle: .module)
       )
-      let hint = localization.resolve(
+      localizedFallbackAccessibilityHint = localization.resolve(
         key: "editor.accessibility.hint",
         defaultValue: "Editable text area",
         fallback: String(
@@ -3482,20 +3626,30 @@
       )
       if accessibilityLabel == nil || accessibilityLabel == defaultAccessibilityLabel {
         accessibilityLabel = label
+        defaultAccessibilityLabel = label
       }
+      syncPlaceholderAccessibilityHint()
+    }
+
+    private func syncPlaceholderAccessibilityHint() {
+      let desiredHint =
+        layout.isShowingPlaceholder
+        ? (placeholder.flatMap { $0.isEmpty ? nil : $0 } ?? localizedFallbackAccessibilityHint)
+        : localizedFallbackAccessibilityHint
       if accessibilityHint == nil || accessibilityHint == defaultAccessibilityHint {
-        accessibilityHint = hint
+        if accessibilityHint != desiredHint {
+          accessibilityHint = desiredHint
+        }
+        defaultAccessibilityHint = desiredHint
       }
-      defaultAccessibilityLabel = label
-      defaultAccessibilityHint = hint
     }
 
     private func pasteboardMarkdown() -> String? {
-      Self.pasteboardMarkdownString(from: .general)
+      Self.pasteboardMarkdownString(from: pasteboard)
     }
 
     private func pasteboardHTML() -> String? {
-      Self.pasteboardHTMLString(from: .general)
+      Self.pasteboardHTMLString(from: pasteboard)
     }
 
     private func clampedRange(_ range: Range<Int>) -> Range<Int> {

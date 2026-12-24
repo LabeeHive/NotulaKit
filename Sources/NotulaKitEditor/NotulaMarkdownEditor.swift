@@ -28,9 +28,15 @@ public struct NotulaMarkdownEditor: View {
   private var inputTraits: EditorInputTraits = .default
   private var exportStrategy: EditorExportStrategy = .immediate
   private var tableOverflowMode: TableOverflowMode = .wrap
+  private var tabularPasteMode: EditorTabularPasteMode = .automatic
+  private var allowsTableColumnResize = false
   private var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
   private var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible
+  private var placeholderText: String?
   private var metricsHandler: ((EditMetrics) -> Void)?
+  private var dropHandler: ((EditorDropPayload) -> Bool)?
+  private var interceptPastePayloadHandler: ((EditorPastePayload) -> Bool)?
+  private var interceptPasteHandler: ((String?, EditorInsertionAnchor) -> Bool)?
   private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
   private var linkActivateHandler: ((LinkActivation) -> Bool)?
   private var footnoteActivateHandler: ((FootnoteActivation) -> Bool)?
@@ -60,9 +66,15 @@ public struct NotulaMarkdownEditor: View {
       .inputTraits(inputTraits)
       .exportStrategy(exportStrategy)
       .tableOverflowMode(tableOverflowMode)
+      .tabularPasteMode(tabularPasteMode)
+      .allowsTableColumnResize(allowsTableColumnResize)
       .headingFoldControlVisibility(headingFoldControlVisibility)
       .codeFenceDisplayMode(codeFenceDisplayMode)
+      .placeholder(placeholderText)
       .onMetrics(metricsHandler)
+      .onDrop(dropHandler)
+      .onInterceptPastePayload(interceptPastePayloadHandler)
+      .onInterceptPaste(interceptPasteHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
       }
@@ -99,9 +111,15 @@ public struct NotulaMarkdownEditor: View {
       .inputTraits(inputTraits)
       .exportStrategy(exportStrategy)
       .tableOverflowMode(tableOverflowMode)
+      .tabularPasteMode(tabularPasteMode)
+      .allowsTableColumnResize(allowsTableColumnResize)
       .headingFoldControlVisibility(headingFoldControlVisibility)
       .codeFenceDisplayMode(codeFenceDisplayMode)
+      .placeholder(placeholderText)
       .onMetrics(metricsHandler)
+      .onDrop(dropHandler)
+      .onInterceptPastePayload(interceptPastePayloadHandler)
+      .onInterceptPaste(interceptPasteHandler)
       if let attachmentActivateHandler {
         editor = editor.onAttachmentActivate(attachmentActivateHandler)
       }
@@ -203,6 +221,36 @@ public struct NotulaMarkdownEditor: View {
     return copy
   }
 
+  public func tabularPasteMode(_ mode: EditorTabularPasteMode) -> Self {
+    var copy = self
+    copy.tabularPasteMode = mode
+    return copy
+  }
+
+  public func allowsTableColumnResize(_ isEnabled: Bool) -> Self {
+    var copy = self
+    copy.allowsTableColumnResize = isEnabled
+    return copy
+  }
+
+  public func onDrop(_ handler: ((EditorDropPayload) -> Bool)?) -> Self {
+    var copy = self
+    copy.dropHandler = handler
+    return copy
+  }
+
+  public func onInterceptPastePayload(_ handler: ((EditorPastePayload) -> Bool)?) -> Self {
+    var copy = self
+    copy.interceptPastePayloadHandler = handler
+    return copy
+  }
+
+  public func onInterceptPaste(_ handler: ((String?, EditorInsertionAnchor) -> Bool)?) -> Self {
+    var copy = self
+    copy.interceptPasteHandler = handler
+    return copy
+  }
+
   public func headingFoldControlVisibility(_ visibility: HeadingFoldControlVisibility) -> Self {
     var copy = self
     copy.headingFoldControlVisibility = visibility
@@ -212,6 +260,12 @@ public struct NotulaMarkdownEditor: View {
   public func codeFenceDisplayMode(_ mode: CodeFenceDisplayMode) -> Self {
     var copy = self
     copy.codeFenceDisplayMode = mode
+    return copy
+  }
+
+  public func placeholder(_ text: String?) -> Self {
+    var copy = self
+    copy.placeholderText = text
     return copy
   }
 

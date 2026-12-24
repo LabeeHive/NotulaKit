@@ -51,6 +51,7 @@ public final class NotulaEditorSession {
   @ObservationIgnored private var searchSession: EditorSearchSession?
   @ObservationIgnored private var headingOutline: EditorHeadingOutline?
   @ObservationIgnored private var attachmentResizer = EditorAttachmentResizer()
+  @ObservationIgnored private var statisticsTracker = EditorDocumentStatisticsTracker()
   @ObservationIgnored private var isSyncingState = false
 
   public var formatting: EditorFormattingProxy { EditorFormattingProxy(session: self) }
@@ -64,6 +65,7 @@ public final class NotulaEditorSession {
   public var math: EditorMathProxy { EditorMathProxy(session: self) }
   public var attachments: EditorAttachmentProxy { EditorAttachmentProxy(session: self) }
   public var insertion: EditorInsertionProxy { EditorInsertionProxy(session: self) }
+  public var completion: EditorCompletionProxy { EditorCompletionProxy(session: self) }
   public var hasPendingExport: Bool { activeHost()?.hasPendingExport ?? false }
 
   public init(documentID: UUID) {
@@ -87,6 +89,11 @@ public final class NotulaEditorSession {
   public func flushExport() {
     guard let host = activeHost() else { return }
     host.flushExport()
+  }
+
+  public func documentStatistics() -> EditorDocumentStatistics? {
+    guard let host = activeHost(), let model = host.model else { return nil }
+    return statisticsTracker.statistics(for: model)
   }
 
   public func viewRect(forDocumentRect rect: CGRect) -> CGRect? {
@@ -138,6 +145,7 @@ public final class NotulaEditorSession {
     searchSession = nil
     headingOutline = nil
     attachmentResizer = EditorAttachmentResizer()
+    statisticsTracker.reset()
     newHost.onStateChange = { [weak self, weak newHost] in
       guard let self, let newHost, self.host === newHost else { return }
       self.syncState()
@@ -170,6 +178,7 @@ public final class NotulaEditorSession {
     }
     searchSession = nil
     headingOutline = nil
+    statisticsTracker.reset()
     isAttached = false
     isFocused = false
     selection = nil
@@ -185,7 +194,7 @@ public final class NotulaEditorSession {
     guard let host else { return nil }
     guard host.isAlive else {
       detachHost(host)
-      return nil
+      return self.host?.isAlive == true ? self.host : nil
     }
     return host
   }

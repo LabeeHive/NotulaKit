@@ -738,6 +738,7 @@ struct NotulaEditorTableInteractionTests {
       let source = "Intro\n\n| A | B |\n| :--- | ---: |\n| 1 | 2 |\n| 3 | 4 |"
       let (window, textView) = makeMountedTextView(markdown: source)
       defer { window.orderOut(nil) }
+      textView.allowsTableColumnResize = true
       let session = NotulaEditorSession(documentID: Self.docID)
       session.attachView(textView)
       textView.model.setCaret(TextPosition(paragraph: 2, offset: 0))

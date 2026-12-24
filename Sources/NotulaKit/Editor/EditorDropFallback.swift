@@ -11,7 +11,7 @@ public enum EditorDropFallback {
       }
       payloads.append(converted)
       if case .text(let string) = converted {
-        didEndWithNewline = string.hasSuffix("\n")
+        didEndWithNewline = endsWithNewline(string)
       } else {
         didEndWithNewline = false
       }
@@ -23,12 +23,17 @@ public enum EditorDropFallback {
     return .items(payloads)
   }
 
+  private static func endsWithNewline(_ text: String) -> Bool {
+    guard let last = text.unicodeScalars.last else { return false }
+    return last == "\n" || last == "\r"
+  }
+
   private static func fallbackItem(for item: EditorDropItem) -> EditorInsertionPayload? {
     switch item {
     case .image, .fileURL:
       return nil
     case .url(let url):
-      guard !url.isFileURL else { return nil }
+      guard !url.isFileURL, url.scheme != nil else { return nil }
       let absolute = url.absoluteString
       guard !absolute.isEmpty else { return nil }
       return .link(title: absolute, url: absolute)

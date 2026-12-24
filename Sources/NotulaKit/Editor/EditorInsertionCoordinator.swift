@@ -70,6 +70,15 @@ public enum EditorInsertionCoordinator {
     }
   }
 
+  package static func preflightRejection(
+    for payload: EditorInsertionPayload,
+    at anchor: EditorInsertionAnchor,
+    in model: EditorModel,
+    adapters: [any AttachmentSyntaxAdapterProtocol]
+  ) -> EditorCommandRejection? {
+    validatePayload(payload, anchor: anchor, in: model, adapters: adapters)
+  }
+
   private static func performAtomic(
     in model: EditorModel,
     body: (inout [AppliedTransaction]) -> EditorCommandOutcome
@@ -148,21 +157,52 @@ public enum EditorInsertionCoordinator {
     case .items(let items):
       let flattened = flatten(items)
       guard !flattened.isEmpty else { return .noChange }
-      for (index, item) in flattened.enumerated() {
+      let startPosition = resolvedStartPosition(for: anchor, in: model)
+      let startParagraph = startPosition.flatMap { model.document.paragraph(withID: $0.id) }
+      let canTextEscapeBlock: Bool
+      let canMarkdownEscapeBlock: Bool
+      if let startParagraph {
+        let content = startParagraph.content
+        canTextEscapeBlock =
+          content.block.kind.isAlert
+          || StructureRules.needsFollowingParagraph(startParagraph, in: model.document)
+        canMarkdownEscapeBlock =
+          !(content.block.kind.isTable || content.block.kind == .code
+          || content.isAutomaticFormattingDisabled)
+      } else {
+        canTextEscapeBlock = false
+        canMarkdownEscapeBlock = false
+      }
+      var hasEscapedInitialBlock = false
+      for item in flattened {
         switch item {
         case .attachment(let source):
-          if index == 0 {
-            guard let position = resolvedStartPosition(for: anchor, in: model) else {
+          if !hasEscapedInitialBlock {
+            guard let startPosition else {
               return .invalidRange
             }
-            if !isAttachmentSupported(at: position, anchor: anchor, in: model) {
+            if !isAttachmentSupported(at: startPosition, anchor: anchor, in: model) {
               return .unsupportedContext
             }
           }
           if model.document.parseAttachmentLine(source, adapters: adapters) == nil {
             return .unsupportedContext
           }
-        default:
+        case .markdown:
+          if let rejection = validatePayload(item, anchor: anchor, in: model, adapters: adapters) {
+            return rejection
+          }
+          if canMarkdownEscapeBlock {
+            hasEscapedInitialBlock = true
+          }
+        case .text, .declined, .link:
+          if let rejection = validatePayload(item, anchor: anchor, in: model, adapters: adapters) {
+            return rejection
+          }
+          if canTextEscapeBlock {
+            hasEscapedInitialBlock = true
+          }
+        case .cancelled, .items:
           if let rejection = validatePayload(item, anchor: anchor, in: model, adapters: adapters) {
             return rejection
           }
@@ -340,9 +380,15 @@ public enum EditorInsertionCoordinator {
         for: anchor, target: position, in: model, appliedTransactions: &appliedTransactions
       )
     else { return .rejected(.invalidRange) }
+    guard let paragraph = model.document.paragraph(withID: position.id) else {
+      return .rejected(.invalidRange)
+    }
+    let fallbackText =
+      paragraph.content.block.kind.isTableCells
+      ? EditorModel.sanitizeForTableCell(markdown) : markdown
     let result =
       model.document.syntaxAdapter?.insertRichSource(model.document, at: position, markdown)
-      ?? Edits.insertPlain(model.document, at: position, markdown, styles: nil)
+      ?? Edits.insertPlain(model.document, at: position, fallbackText, styles: nil)
     guard !result.operations.isEmpty else { return .rejected(.noChange) }
     guard let applied = model.run(result.operations, origin: .paste, caretAfter: result.caret)
     else { return .rejected(.invalidRange) }

@@ -40,6 +40,16 @@ concurrency = { group = "simulator", scope = "machine" }
 idle = 600
 script = "tasks/ios-selftest.lua"
 
+[tasks.ios-test]
+description = "Run NotulaKitEditorTests, including its iOS-only tests, on the project's own simulator, erased first (on demand; not part of check or CI)"
+group = "check"
+concurrency = { group = "simulator", scope = "machine" }
+idle = 600
+script = "tasks/ios-test.lua"
+[[tasks.ios-test.args]]
+name = "filter"
+help = "a test suite or test in NotulaKitEditorTests, as -only-testing takes it"
+
 [tasks.ui-test]
 description = "Run the iOS UI tests on the project's own simulator, erased first"
 group = "check"
