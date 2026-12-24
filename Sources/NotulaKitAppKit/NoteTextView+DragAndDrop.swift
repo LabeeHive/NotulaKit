@@ -175,6 +175,16 @@ extension NoteTextView {
     if let onDropItems, onDropItems(items, clampedPosition) {
       return true
     }
+    if let onDirectDrop {
+      let anchor = EditorInsertionCoordinator.capture(
+        from: model,
+        documentID: bridgeDocumentID,
+        at: clampedPosition
+      )
+      if onDirectDrop(EditorDropPayload(items: items, anchor: anchor)) {
+        return true
+      }
+    }
     guard let fallbackPayload = EditorDropFallback.insertionPayload(for: items) else {
       return false
     }
@@ -204,7 +214,33 @@ extension NoteTextView {
 
   private func canAcceptDrag(_ sender: any NSDraggingInfo) -> Bool {
     guard !isReadOnly, model.marked == nil else { return false }
-    return sender.draggingPasteboard.availableType(from: Self.supportedDraggedTypes) != nil
+    if hasDropHandler {
+      return sender.draggingPasteboard.availableType(from: Self.supportedDraggedTypes) != nil
+    }
+    return Self.hasFallbackDroppableContent(in: sender.draggingPasteboard)
+  }
+
+  private static func hasFallbackDroppableContent(in pasteboard: NSPasteboard) -> Bool {
+    guard let items = pasteboard.pasteboardItems, !items.isEmpty else { return false }
+    let imageTypes = Set(supportedImagePasteboardTypes.map(\.type))
+    for item in items {
+      if resolvedFileURL(from: item) != nil {
+        continue
+      }
+      if item.types.contains(where: { imageTypes.contains($0) }) {
+        continue
+      }
+      if let url = resolvedURL(from: item) {
+        if !url.isFileURL, !url.absoluteString.isEmpty {
+          return true
+        }
+        continue
+      }
+      if let text = item.string(forType: .string), !text.isEmpty {
+        return true
+      }
+    }
+    return false
   }
 
   private func dropPosition(for sender: any NSDraggingInfo) -> TextPosition {

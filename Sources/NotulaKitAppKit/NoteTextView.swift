@@ -120,6 +120,25 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   package var onBeforePaste: ((String?, TextPosition) -> Bool)?
   package var onBeforeRichPaste: ((EditorRawPasteContent, TextPosition) -> Bool)?
   package var onDropItems: (([EditorDropItem], TextPosition) -> Bool)?
+  package var onDirectBeforePaste: ((String?, EditorInsertionAnchor) -> Bool)?
+  package var onDirectBeforeRichPaste: ((EditorPastePayload) -> Bool)?
+  package var onDirectDrop: ((EditorDropPayload) -> Bool)?
+  package var hasDropHandler: Bool { onDropItems != nil || onDirectDrop != nil }
+  package var tabularPasteMode: EditorTabularPasteMode = .automatic
+  package var allowsTableColumnResize = false {
+    didSet {
+      guard allowsTableColumnResize != oldValue else { return }
+      if !allowsTableColumnResize {
+        let hadResize = activeTableColumnResizeDrag != nil || tableColumnResizer.hasActivePreview
+        activeTableColumnResizeDrag = nil
+        tableColumnResizer.cancelAllPreviews(layout: layout)
+        if hadResize {
+          refreshAfterTableControlChange()
+        }
+      }
+      window?.invalidateCursorRects(for: self)
+    }
+  }
   package var dropIndicatorPosition: TextPosition? {
     didSet {
       guard dropIndicatorPosition != oldValue else { return }
@@ -330,7 +349,11 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     set {
       guard layout.placeholder != newValue else { return }
       layout.placeholder = newValue
-      needsDisplay = true
+      if model.document.count == 1, model.document.paragraphs[0].content.isEmpty {
+        relayout()
+      } else {
+        needsDisplay = true
+      }
     }
   }
 
@@ -1563,10 +1586,19 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
         column: $0.columnRange.lowerBound)
     }
     let effectivePastePosition = pastePosition ?? model.caret
-    if let onBeforeRichPaste,
-      onBeforeRichPaste(extractRawPasteContent(from: pasteboard), effectivePastePosition)
+    let rawPasteContent: EditorRawPasteContent? =
+      (onBeforeRichPaste != nil || onDirectBeforeRichPaste != nil)
+      ? extractRawPasteContent(from: pasteboard) : nil
+    if let onBeforeRichPaste, let rawPasteContent,
+      onBeforeRichPaste(rawPasteContent, effectivePastePosition)
     {
       return
+    }
+    if let onDirectBeforeRichPaste, let rawPasteContent {
+      let anchor = capturePasteAnchor(at: effectivePastePosition)
+      if onDirectBeforeRichPaste(rawPasteContent.payload(anchor: anchor)) {
+        return
+      }
     }
     let fragmentData = pasteboard.data(forType: Self.fragmentPasteboardType)
     let hasValidFragment = fragmentData.flatMap(RichTextFragment.init(data:)) != nil
@@ -1578,6 +1610,12 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     if let onBeforePaste, onBeforePaste(text, effectivePastePosition) {
       return
     }
+    if let onDirectBeforePaste {
+      let anchor = capturePasteAnchor(at: effectivePastePosition)
+      if onDirectBeforePaste(text, anchor) {
+        return
+      }
+    }
     let htmlLines = pasteboardHTML().map { HTMLDecoder().decode($0) } ?? []
     let isInsideTable = pastePosition != nil || model.isInTable
     let resolution = EditorTablePasteResolver.resolve(
@@ -1587,12 +1625,17 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       plainText: plainText,
       htmlLines: htmlLines,
       isInsideTable: isInsideTable,
-      pastePosition: pastePosition)
+      pastePosition: pastePosition,
+      tabularPasteMode: tabularPasteMode)
     guard resolution != .none else { return }
     edit {
       switch resolution {
       case .insertFragment(let data):
-        _ = model.insertFragmentData(data)
+        performNonTabularPasteIntoSelectedCells(
+          cellSelectionBeforePaste, pastePosition: pastePosition
+        ) {
+          _ = model.insertFragmentData(data)
+        }
       case .pasteTableRows(let rows, let targetPosition, let hasHeaderRow):
         let outcome = EditorTableOperations.paste(
           rows,
@@ -1608,10 +1651,18 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
           model.insertMarkdown(fallbackText)
         }
       case .insertDecodedLines(let lines):
-        _ = model.insertDecodedLines(lines)
+        performNonTabularPasteIntoSelectedCells(
+          cellSelectionBeforePaste, pastePosition: pastePosition
+        ) {
+          _ = model.insertDecodedLines(lines)
+        }
       case .insertText(let insertText):
-        if !model.insertAttachment(insertText, adapters: attachmentAdapters) {
-          model.insertMarkdown(insertText)
+        performNonTabularPasteIntoSelectedCells(
+          cellSelectionBeforePaste, pastePosition: pastePosition
+        ) {
+          if !model.insertAttachment(insertText, adapters: attachmentAdapters) {
+            model.insertMarkdown(insertText)
+          }
         }
       case .none:
         break
@@ -1622,7 +1673,20 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
   @objc func pasteAsPlainText(_ sender: Any?) {
     guard !isReadOnly, model.marked == nil else { return }
     guard let text = pasteboard.string(forType: .string), !text.isEmpty else { return }
-    edit { model.insertPlainText(text) }
+    let cellSelectionBeforePaste = tableCellSelection
+    let pastePosition = cellSelectionBeforePaste.flatMap {
+      tableCellStartPosition(
+        tableStartParagraph: $0.tableStartParagraph,
+        row: $0.rowRange.lowerBound,
+        column: $0.columnRange.lowerBound)
+    }
+    edit {
+      performNonTabularPasteIntoSelectedCells(
+        cellSelectionBeforePaste, pastePosition: pastePosition
+      ) {
+        model.insertPlainText(text)
+      }
+    }
   }
 
   @objc package func undo(_ sender: Any?) {
@@ -1652,17 +1716,21 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     case #selector(cut(_:)):
       return !isReadOnly && (model.selection != nil || tableCellSelection != nil)
     case #selector(paste(_:)):
+      let hasNonEmptyString = pasteboard.string(forType: .string).map { !$0.isEmpty } ?? false
       return !isReadOnly
         && model.marked == nil
         && (pasteboard.data(forType: Self.fragmentPasteboardType) != nil
           || pasteboard.string(forType: Self.markdownPasteboardType) != nil
           || pasteboard.string(forType: Self.legacyMarkdownPasteboardType) != nil
           || pasteboardHTML() != nil
-          || pasteboard.string(forType: .string) != nil
-          || (onBeforeRichPaste != nil && hasInterceptablePasteContent(in: pasteboard))
-          || (onBeforePaste != nil && !(pasteboard.types?.isEmpty ?? true)))
+          || hasNonEmptyString
+          || ((onBeforeRichPaste != nil || onDirectBeforeRichPaste != nil)
+            && hasInterceptablePasteContent(in: pasteboard))
+          || ((onBeforePaste != nil || onDirectBeforePaste != nil)
+            && !(pasteboard.types?.isEmpty ?? true)))
     case #selector(pasteAsPlainText(_:)):
-      return !isReadOnly && model.marked == nil && pasteboard.string(forType: .string) != nil
+      let hasNonEmptyPlainText = pasteboard.string(forType: .string).map { !$0.isEmpty } ?? false
+      return !isReadOnly && model.marked == nil && hasNonEmptyPlainText
     case #selector(toggleBoldAction(_:)):
       return validateStyleAction(.bold, menuItem: item as? NSMenuItem)
     case #selector(toggleItalicAction(_:)):
@@ -1907,6 +1975,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
       exportedRevision = model.revision
       return exportNow(shouldNotifyMetrics: shouldNotifyMetrics)
     case .debounced(let duration):
+      guard exportedRevision != model.revision else { return 0 }
       exportedRevision = model.revision
       pendingExport?.cancel()
       pendingExport = Task { @MainActor [weak self] in
@@ -2406,9 +2475,11 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
         position += 1
         continue
       }
-      for boundaryRect in geometry.columnBoundaryRects
-      where boundaryRect.width > 0 && boundaryRect.intersects(visibleRect) {
-        addCursorRect(boundaryRect, cursor: .resizeLeftRight)
+      if allowsTableColumnResize {
+        for boundaryRect in geometry.columnBoundaryRects
+        where boundaryRect.width > 0 && boundaryRect.intersects(visibleRect) {
+          addCursorRect(boundaryRect, cursor: .resizeLeftRight)
+        }
       }
       position = max(position + 1, geometry.tableEndParagraph + 1)
     }
@@ -2434,6 +2505,7 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     guard let hit = layout.tableControlHit(at: point) else { return false }
     switch hit {
     case .columnResizeBoundary(let tableStartParagraph, let columnIndex):
+      guard allowsTableColumnResize else { return false }
       return beginTableColumnResizeDrag(
         tableStartParagraph: tableStartParagraph, columnIndex: columnIndex, at: point)
     case .addRow(let tableStartParagraph):
@@ -2821,6 +2893,40 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
     return TextPosition(paragraph: paragraphIndex, offset: ranges[clampedColumn].lowerBound)
   }
 
+  private func performNonTabularPasteIntoSelectedCells(
+    _ selection: EditorTableCellSelection?,
+    pastePosition: TextPosition?,
+    insert: () -> Void
+  ) {
+    let didClearCells: Bool
+    if let selection {
+      didClearCells =
+        EditorTableOperations.clearCellRect(
+          in: model,
+          tableStartParagraph: selection.tableStartParagraph,
+          rowRange: selection.rowRange,
+          columnRange: selection.columnRange,
+          isReadOnly: isReadOnly
+        ).isApplied
+      let targetPosition =
+        tableCellStartPosition(
+          tableStartParagraph: selection.tableStartParagraph,
+          row: selection.rowRange.lowerBound,
+          column: selection.columnRange.lowerBound
+        ) ?? pastePosition
+      if let targetPosition {
+        model.setCaret(model.clamped(targetPosition))
+      }
+    } else {
+      didClearCells = false
+    }
+    let revisionBeforeInsert = model.revision
+    insert()
+    if didClearCells, model.revision != revisionBeforeInsert {
+      model.history.mergeLastTwo()
+    }
+  }
+
   private func drawBlockHighlight(in context: CGContext, rect: CGRect) {
     guard let range = highlightedBlockRange, model.document.count > 0 else { return }
     let lower = max(0, range.lowerBound)
@@ -2877,6 +2983,13 @@ package final class NoteTextView: NSView, @MainActor NSTextInputClient,
         context.fill(highlight)
       }
     }
+  }
+
+  private func capturePasteAnchor(at position: TextPosition) -> EditorInsertionAnchor {
+    let explicitPosition: TextPosition? =
+      (model.selection != nil && model.caret == position) ? nil : position
+    return EditorInsertionCoordinator.capture(
+      from: model, documentID: bridgeDocumentID, at: explicitPosition)
   }
 
   private func updateCaret() {

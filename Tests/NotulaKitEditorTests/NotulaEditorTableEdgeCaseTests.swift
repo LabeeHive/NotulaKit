@@ -256,6 +256,7 @@ struct NotulaEditorTableEdgeCaseTests {
       let source = "Intro\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |"
       let (window, textView) = makeMountedTextView(markdown: source)
       defer { window.orderOut(nil) }
+      textView.allowsTableColumnResize = true
       textView.model.setCaret(TextPosition(paragraph: 0, offset: 0))
       let inactiveGeometry = try #require(textView.layout.tableControlGeometry(forTableAt: 2))
       let inactiveAddRowPoint = CGPoint(

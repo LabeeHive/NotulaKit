@@ -30,10 +30,15 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
   private var inputTraits: EditorInputTraits = .default
   private var exportStrategy: EditorExportStrategy = .immediate
   private var tableOverflowMode: TableOverflowMode = .wrap
+  private var tabularPasteMode: EditorTabularPasteMode = .automatic
+  private var allowsTableColumnResize = false
   private var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
   private var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible
   private var placeholderText: String?
   private var metricsHandler: ((EditMetrics) -> Void)?
+  private var dropHandler: ((EditorDropPayload) -> Bool)?
+  private var interceptPastePayloadHandler: ((EditorPastePayload) -> Bool)?
+  private var interceptPasteHandler: ((String?, EditorInsertionAnchor) -> Bool)?
   private var attachmentActivateHandler: ((AttachmentReference) -> Void)?
   private var linkActivateHandler: ((LinkActivation) -> Bool)?
   private var footnoteActivateHandler: ((FootnoteActivation) -> Bool)?
@@ -104,6 +109,36 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
   package func tableOverflowMode(_ mode: TableOverflowMode) -> Self {
     var copy = self
     copy.tableOverflowMode = mode
+    return copy
+  }
+
+  package func tabularPasteMode(_ mode: EditorTabularPasteMode) -> Self {
+    var copy = self
+    copy.tabularPasteMode = mode
+    return copy
+  }
+
+  package func allowsTableColumnResize(_ isEnabled: Bool) -> Self {
+    var copy = self
+    copy.allowsTableColumnResize = isEnabled
+    return copy
+  }
+
+  package func onDrop(_ handler: ((EditorDropPayload) -> Bool)?) -> Self {
+    var copy = self
+    copy.dropHandler = handler
+    return copy
+  }
+
+  package func onInterceptPastePayload(_ handler: ((EditorPastePayload) -> Bool)?) -> Self {
+    var copy = self
+    copy.interceptPastePayloadHandler = handler
+    return copy
+  }
+
+  package func onInterceptPaste(_ handler: ((String?, EditorInsertionAnchor) -> Bool)?) -> Self {
+    var copy = self
+    copy.interceptPasteHandler = handler
     return copy
   }
 
@@ -230,6 +265,9 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
       editor.onBeforePaste = nil
       editor.onBeforeRichPaste = nil
       editor.onDropItems = nil
+      editor.onDirectBeforePaste = nil
+      editor.onDirectBeforeRichPaste = nil
+      editor.onDirectDrop = nil
       editor.dropIndicatorPosition = nil
       editor.onInterceptKey = nil
       editor.onChange = nil
@@ -256,10 +294,15 @@ package struct NoteTextViewRepresentable: NSViewRepresentable {
     editor.inputTraits = inputTraits
     editor.exportStrategy = exportStrategy
     editor.tableOverflowMode = tableOverflowMode
+    editor.tabularPasteMode = tabularPasteMode
+    editor.allowsTableColumnResize = allowsTableColumnResize
     editor.headingFoldControlVisibility = headingFoldControlVisibility
     editor.codeFenceDisplayMode = codeFenceDisplayMode
     editor.placeholder = placeholderText
     editor.onMetrics = metricsHandler
+    editor.onDirectDrop = dropHandler
+    editor.onDirectBeforeRichPaste = interceptPastePayloadHandler
+    editor.onDirectBeforePaste = interceptPasteHandler
     editor.onAttachmentActivate = attachmentActivateHandler
     editor.onLinkActivate = linkActivateHandler
     editor.onFootnoteActivate = footnoteActivateHandler

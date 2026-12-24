@@ -85,16 +85,21 @@
       canHandle session: any UIDropSession
     ) -> Bool {
       guard !isReadOnly, model.marked == nil else { return false }
-      return session.hasItemsConforming(toTypeIdentifiers: Self.supportedDropTypeIdentifiers)
-        || session.canLoadObjects(ofClass: URL.self)
-        || session.canLoadObjects(ofClass: String.self)
+      if hasDropHandler {
+        return session.hasItemsConforming(toTypeIdentifiers: Self.supportedDropTypeIdentifiers)
+          || session.canLoadObjects(ofClass: URL.self)
+          || session.canLoadObjects(ofClass: String.self)
+      }
+      return Self.hasFallbackDroppableItems(in: session)
     }
 
     public func dropInteraction(
       _ interaction: UIDropInteraction,
       sessionDidUpdate session: any UIDropSession
     ) -> UIDropProposal {
-      guard !isReadOnly, model.marked == nil else {
+      guard !isReadOnly, model.marked == nil,
+        hasDropHandler || Self.hasFallbackDroppableItems(in: session)
+      else {
         dropIndicatorPosition = nil
         return UIDropProposal(operation: .forbidden)
       }
@@ -222,6 +227,16 @@
       if let onDropItems, onDropItems(items, clampedPosition) {
         return true
       }
+      if let onDirectDrop {
+        let anchor = EditorInsertionCoordinator.capture(
+          from: model,
+          documentID: bridgeDocumentID,
+          at: clampedPosition
+        )
+        if onDirectDrop(EditorDropPayload(items: items, anchor: anchor)) {
+          return true
+        }
+      }
       guard let fallbackPayload = EditorDropFallback.insertionPayload(for: items) else {
         return false
       }
@@ -253,6 +268,26 @@
       return outcome.isApplied
     }
 
+    private static func hasFallbackDroppableItems(in session: any UIDropSession) -> Bool {
+      for item in session.items {
+        let provider = item.itemProvider
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+          continue
+        }
+        if matchedImageContentType(for: provider) != nil {
+          continue
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
+          || provider.canLoadObject(ofClass: URL.self)
+          || provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
+          || provider.canLoadObject(ofClass: String.self)
+        {
+          return true
+        }
+      }
+      return false
+    }
+
     private static func loadDropItem(
       from provider: NSItemProvider,
       at index: Int,
@@ -262,16 +297,27 @@
       if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
         if provider.canLoadObject(ofClass: URL.self) {
           _ = provider.loadObject(ofClass: URL.self) { url, _ in
-            let item: EditorDropItem? =
-              if let url, url.isFileURL {
-                .fileURL(url.standardizedFileURL)
-              } else if let url, url.scheme != nil {
-                .url(url)
-              } else {
-                nil
+            if let url {
+              let item: EditorDropItem? =
+                url.isFileURL
+                ? .fileURL(url.standardizedFileURL)
+                : (url.scheme != nil ? .url(url) : nil)
+              Task { @MainActor in
+                batch.record(item, at: index)
               }
-            Task { @MainActor in
-              batch.record(item, at: index)
+              return
+            }
+            _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) {
+              data, _ in
+              let item: EditorDropItem? =
+                if let data, let url = Self.urlFromData(data), url.isFileURL {
+                  .fileURL(url.standardizedFileURL)
+                } else {
+                  nil
+                }
+              Task { @MainActor in
+                batch.record(item, at: index)
+              }
             }
           }
           return
@@ -313,9 +359,44 @@
       if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
         || provider.canLoadObject(ofClass: URL.self)
       {
-        _ = provider.loadObject(ofClass: URL.self) { url, _ in
-          let item: EditorDropItem? =
+        if provider.canLoadObject(ofClass: URL.self) {
+          _ = provider.loadObject(ofClass: URL.self) { url, _ in
             if let url {
+              let item: EditorDropItem? =
+                url.isFileURL
+                ? .fileURL(url.standardizedFileURL)
+                : (url.scheme != nil ? .url(url) : nil)
+              Task { @MainActor in
+                batch.record(item, at: index)
+              }
+              return
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+              _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.url.identifier) {
+                data, _ in
+                let item: EditorDropItem? =
+                  if let data, let url = Self.urlFromData(data) {
+                    url.isFileURL
+                      ? .fileURL(url.standardizedFileURL)
+                      : (url.scheme != nil ? .url(url) : nil)
+                  } else {
+                    nil
+                  }
+                Task { @MainActor in
+                  batch.record(item, at: index)
+                }
+              }
+              return
+            }
+            Task { @MainActor in
+              batch.record(nil, at: index)
+            }
+          }
+          return
+        }
+        _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.url.identifier) { data, _ in
+          let item: EditorDropItem? =
+            if let data, let url = Self.urlFromData(data) {
               url.isFileURL
                 ? .fileURL(url.standardizedFileURL)
                 : (url.scheme != nil ? .url(url) : nil)
@@ -332,9 +413,39 @@
       if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
         || provider.canLoadObject(ofClass: String.self)
       {
-        _ = provider.loadObject(ofClass: String.self) { text, _ in
-          let item: EditorDropItem? =
+        if provider.canLoadObject(ofClass: String.self) {
+          _ = provider.loadObject(ofClass: String.self) { text, _ in
             if let text, !text.isEmpty {
+              Task { @MainActor in
+                batch.record(.text(text), at: index)
+              }
+              return
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+              _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.plainText.identifier) {
+                data, _ in
+                let item: EditorDropItem? =
+                  if let data, let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                    .text(text)
+                  } else {
+                    nil
+                  }
+                Task { @MainActor in
+                  batch.record(item, at: index)
+                }
+              }
+              return
+            }
+            Task { @MainActor in
+              batch.record(nil, at: index)
+            }
+          }
+          return
+        }
+        _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.plainText.identifier) {
+          data, _ in
+          let item: EditorDropItem? =
+            if let data, let text = String(data: data, encoding: .utf8), !text.isEmpty {
               .text(text)
             } else {
               nil
