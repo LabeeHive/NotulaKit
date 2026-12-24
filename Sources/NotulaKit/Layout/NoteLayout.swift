@@ -22,6 +22,8 @@ public final class NoteLayout {
     var isCollapsed: Bool
     var attachmentDescriptor: AttachmentDescriptor?
     var displayMathRole: ParagraphLayout.DisplayMathRole?
+    var isBlankLineCompact: Bool
+    var codeFencePresentation: ParagraphLayout.CodeFencePresentation
   }
 
   private struct Entry {
@@ -133,6 +135,18 @@ public final class NoteLayout {
       structureVersion = -1
     }
   }
+  public var headingFoldControlVisibility: HeadingFoldControlVisibility = .always
+  public var hoveredHeadingParagraphID: Int?
+  public var codeFenceDisplayMode: CodeFenceDisplayMode = .alwaysVisible {
+    didSet {
+      guard codeFenceDisplayMode != oldValue else { return }
+      live.removeAll()
+      providerGeneration += 1
+      appearanceGeneration += 1
+      structureVersion = -1
+    }
+  }
+  public private(set) var appearanceGeneration = 0
   public var padding: CGFloat {
     let gutter = min(theme.horizontalPadding, max(0, (width - 40) / 2))
     guard let limit = theme.maximumTextWidth else { return gutter }
@@ -154,6 +168,13 @@ public final class NoteLayout {
   private var codeLanguages: [String] = []
   private var codeBlockRegions: [CodeBlockRegion] = []
   private var codeBlockIndices: [Int?] = []
+  private var codeFenceBlockRanges: [Int: ClosedRange<Int>] = [:]
+  private var codeFenceRanges: [ClosedRange<Int>] = []
+  private var openingFencePositions: Set<Int> = []
+  private var lastActiveFocusRange: ClosedRange<Int>?
+  private var lastInteractiveStructureVersion = -1
+  private var lastInteractiveBlockVersion = -1
+  private var expandedInteractiveParagraphIDs: Set<Int> = []
   private var codeHighlightCache: [Int: CodeBlockCacheEntry] = [:]
   private var displayMathRoles: [ParagraphLayout.DisplayMathRole?] = []
   private var lastDisplayMathRoles: [Int: ParagraphLayout.DisplayMathRole] = [:]
@@ -215,21 +236,21 @@ public final class NoteLayout {
     }
   }
 
-  public func setTheme(_ value: NoteTheme) {
-    if value.identifier != theme.identifier || value.bodySize != theme.bodySize
-      || value.isDark != theme.isDark || value.lineHeightMultiplier != theme.lineHeightMultiplier
-      || value.fontFamily != theme.fontFamily
-      || value.monospaceFontFamily != theme.monospaceFontFamily
-    {
-      theme = value
-      fonts = FontSet(size: value.bodySize)
-      cellCache.removeAll()
-      tableMemo.removeAll()
-      tableControlGeometryCache.removeAll()
-      codeHighlightCache.removeAll()
-      blockVersion = -1
-      structureVersion = -1
-    }
+  @discardableResult
+  public func setTheme(_ value: NoteTheme) -> Bool {
+    guard !value.matchesLayoutTheme(theme) else { return false }
+    theme = value
+    fonts = FontSet(size: value.bodySize)
+    cellCache.removeAll()
+    tableMemo.removeAll()
+    tableControlGeometryCache.removeAll()
+    codeHighlightCache.removeAll()
+    live.removeAll()
+    providerGeneration += 1
+    appearanceGeneration += 1
+    blockVersion = -1
+    structureVersion = -1
+    return true
   }
 
   // MARK: Synchronisation
@@ -255,6 +276,14 @@ public final class NoteLayout {
       codeHighlightCache.removeAll()
       codeBlockRegions.removeAll()
       codeBlockIndices.removeAll()
+      codeFenceBlockRanges.removeAll()
+      codeFenceRanges.removeAll()
+      openingFencePositions.removeAll()
+      hoveredHeadingParagraphID = nil
+      lastActiveFocusRange = nil
+      lastInteractiveStructureVersion = -1
+      lastInteractiveBlockVersion = -1
+      expandedInteractiveParagraphIDs.removeAll()
       metricsGenerations.removeAll()
       lastDisplayMathRoles.removeAll()
       structureVersion = -1
@@ -383,11 +412,169 @@ public final class NoteLayout {
       }
     }
     lastMarkedRange = currentMarkedRange
+    _ = syncInteractiveDisplay(for: model)
   }
 
-  func estimatedHeight(_ content: LineContent, edges: BlockEdges = []) -> CGFloat {
+  @discardableResult
+  public func syncInteractiveDisplay(for model: EditorModel) -> Bool {
+    let paragraphs = model.document.paragraphs
+    guard count > 0, !paragraphs.isEmpty else {
+      lastActiveFocusRange = nil
+      expandedInteractiveParagraphIDs.removeAll()
+      return false
+    }
+    let usesFocusDependentBlankLines: Bool
+    if case .compactBetweenBlocks = theme.blankLineDisplayMode {
+      usesFocusDependentBlankLines = true
+    } else {
+      usesFocusDependentBlankLines = false
+    }
+    let usesFocusDependentCodeFences = codeFenceDisplayMode == .hideWhenInactive
+    guard usesFocusDependentBlankLines || usesFocusDependentCodeFences else {
+      lastActiveFocusRange = nil
+      if !expandedInteractiveParagraphIDs.isEmpty {
+        expandedInteractiveParagraphIDs.removeAll()
+      }
+      return false
+    }
+
+    let nextFocusRange = activeFocusParagraphRange(in: model)
+    let hasSameContext =
+      lastInteractiveStructureVersion == model.document.structureVersion
+      && lastInteractiveBlockVersion == model.document.blockVersion
+    let previousFocusRange = hasSameContext ? lastActiveFocusRange : nil
+    if hasSameContext, previousFocusRange == nextFocusRange {
+      return false
+    }
+
+    var candidatePositions: Set<Int> = []
+
+    func collectBlankLines(in range: ClosedRange<Int>) {
+      let lower = max(0, min(range.lowerBound, paragraphs.count - 1))
+      let upper = max(lower, min(range.upperBound, paragraphs.count - 1))
+      for pos in lower...upper {
+        let block = paragraphs[pos].content.block
+        if block.kind == .paragraph, block.quote == 0, !block.isListContinuation,
+          paragraphs[pos].content.isEmpty
+        {
+          candidatePositions.insert(pos)
+        }
+      }
+    }
+
+    func collectFenceEndpoints(for fenceRange: ClosedRange<Int>) {
+      if fenceRange.lowerBound < paragraphs.count,
+        paragraphs[fenceRange.lowerBound].content.block.kind.isFence
+      {
+        candidatePositions.insert(fenceRange.lowerBound)
+      }
+      if fenceRange.upperBound < paragraphs.count,
+        paragraphs[fenceRange.upperBound].content.block.kind.isFence
+      {
+        candidatePositions.insert(fenceRange.upperBound)
+      }
+    }
+
+    if let previousFocusRange, let nextFocusRange {
+      if usesFocusDependentBlankLines {
+        for diffRange in Self.symmetricDifferenceRanges(previousFocusRange, nextFocusRange) {
+          collectBlankLines(in: diffRange)
+        }
+      }
+      if usesFocusDependentCodeFences, !codeFenceRanges.isEmpty {
+        for index in codeFenceRangeIndices(overlapping: previousFocusRange) {
+          let fenceRange = codeFenceRanges[index]
+          if !fenceRange.overlaps(nextFocusRange) {
+            collectFenceEndpoints(for: fenceRange)
+          }
+        }
+        for index in codeFenceRangeIndices(overlapping: nextFocusRange) {
+          let fenceRange = codeFenceRanges[index]
+          if !fenceRange.overlaps(previousFocusRange) {
+            collectFenceEndpoints(for: fenceRange)
+          }
+        }
+      }
+    } else {
+      for id in expandedInteractiveParagraphIDs {
+        let position = model.document.indexOf(id)
+        if position >= 0, position < paragraphs.count {
+          candidatePositions.insert(position)
+        }
+      }
+      expandedInteractiveParagraphIDs.removeAll(keepingCapacity: true)
+      if let nextFocusRange {
+        if usesFocusDependentBlankLines {
+          collectBlankLines(in: nextFocusRange)
+        }
+        if usesFocusDependentCodeFences, !codeFenceRanges.isEmpty {
+          for index in codeFenceRangeIndices(overlapping: nextFocusRange) {
+            collectFenceEndpoints(for: codeFenceRanges[index])
+          }
+        }
+      }
+    }
+
+    lastActiveFocusRange = nextFocusRange
+    lastInteractiveStructureVersion = model.document.structureVersion
+    lastInteractiveBlockVersion = model.document.blockVersion
+
+    guard !candidatePositions.isEmpty else { return false }
+
+    var didChange = false
+    for position in candidatePositions where position < count && position < paragraphs.count {
+      let paragraph = paragraphs[position]
+      let targetCompact = isBlankLineCompact(at: position, in: model)
+      let targetFence = codeFencePresentation(at: position, in: model)
+      let isExpandedBlank =
+        usesFocusDependentBlankLines && paragraph.content.block.kind == .paragraph
+        && paragraph.content.block.quote == 0 && !paragraph.content.block.isListContinuation
+        && paragraph.content.isEmpty && !targetCompact
+      let isExpandedFence =
+        usesFocusDependentCodeFences && paragraph.content.block.kind.isFence
+        && targetFence == .raw
+      if isExpandedBlank || isExpandedFence {
+        expandedInteractiveParagraphIDs.insert(paragraph.id)
+      } else {
+        expandedInteractiveParagraphIDs.remove(paragraph.id)
+      }
+
+      let stampMatches =
+        paragraph.heightStamp.isBlankLineCompact == targetCompact
+        && paragraph.heightStamp.codeFencePresentation == targetFence
+      let liveMatches =
+        live[paragraph.id].map {
+          $0.key.isBlankLineCompact == targetCompact
+            && $0.key.codeFencePresentation == targetFence
+        } ?? true
+      guard !stampMatches || !liveMatches else { continue }
+
+      live.removeValue(forKey: paragraph.id)
+      metricsGenerations[paragraph.id, default: 0] += 1
+      let updatedHeight = height(of: paragraph)
+      setIndexHeight(position, updatedHeight)
+      didChange = true
+    }
+
+    if didChange {
+      appearanceGeneration += 1
+    }
+    return didChange
+  }
+
+  func estimatedHeight(
+    _ content: LineContent,
+    edges: BlockEdges = [],
+    isBlankLineCompact: Bool = false,
+    codeFencePresentation: ParagraphLayout.CodeFencePresentation = .raw
+  ) -> CGFloat {
     let block = content.block
-    let spec = BlockMetricsSpec(block: block, theme: theme, edges: edges)
+    let spec = BlockMetricsSpec(
+      block: block, theme: theme, edges: edges,
+      isEmptyLine: content.isEmpty,
+      isBlankLineCompact: isBlankLineCompact,
+      isCodeFenceHidden: block.kind.isFence && codeFencePresentation == .hidden,
+      isCodeFenceLanguageLabel: block.kind.isFence && codeFencePresentation == .languageLabel)
     let rawSpacing = spec.spacingBefore + spec.spacingAfter
     let spacing = rawSpacing.isFinite && rawSpacing >= 0 ? rawSpacing : 0
     let rawAvailable = width - padding * 2 - spec.estimatedInset
@@ -409,7 +596,7 @@ public final class NoteLayout {
     let requestedFamily = spec.isMono ? theme.monospaceFontFamily : theme.fontFamily
     let metrics = fonts.lineMetrics(
       family: requestedFamily, size: size, bold: spec.isBold, mono: spec.isMono,
-      gap: spec.lineGapFactor)
+      gap: spec.lineGapFactor, weight: spec.fontWeight)
     let text = content.text
     if text.isEmpty {
       let latinHeight = metrics.latin.isFinite && metrics.latin > 0 ? metrics.latin : size
@@ -476,6 +663,8 @@ public final class NoteLayout {
     } else {
       attachmentDescriptor = nil
     }
+    let isBlankLineCompact = isBlankLineCompact(at: position, in: model)
+    let codeFencePresentation = codeFencePresentation(at: position, in: model)
     let key = Key(
       version: paragraph.version, width: width, theme: theme.identifier, marked: marked,
       table: table, tableOverflowMode: tableOverflowMode, number: number, lastNumber: lastNumber,
@@ -484,7 +673,8 @@ public final class NoteLayout {
       codeLanguage: codeLanguage, codeHighlightGeneration: lineHighlightGeneration,
       codeHighlightSpans: lineHighlightSpans,
       metricsGeneration: generation, isCollapsed: isCollapsed,
-      attachmentDescriptor: attachmentDescriptor, displayMathRole: displayMathRole)
+      attachmentDescriptor: attachmentDescriptor, displayMathRole: displayMathRole,
+      isBlankLineCompact: isBlankLineCompact, codeFencePresentation: codeFencePresentation)
     if let entry = live[paragraph.id], entry.key == key {
       lastReused += 1
       return entry.layout
@@ -502,7 +692,9 @@ public final class NoteLayout {
       codeHighlightSpans: isCodeLine ? lineHighlightSpans : nil, isCollapsed: isCollapsed,
       attachmentDescriptor: attachmentDescriptor, attachmentProvider: attachmentProvider,
       displayMathRole: displayMathRole, mathRenderer: mathRenderer,
-      isHorizontalScrollEnabled: tableOverflowMode == .scroll)
+      isHorizontalScrollEnabled: tableOverflowMode == .scroll,
+      isBlankLineCompact: isBlankLineCompact,
+      codeFencePresentation: codeFencePresentation)
     lastRebuilt += 1
     live[paragraph.id] = Entry(key: key, layout: built)
     if marked == nil && !isCollapsed {
@@ -510,7 +702,8 @@ public final class NoteLayout {
       paragraph.heightStamp = HeightStamp(
         version: paragraph.version, width: width, theme: theme.identifier, isMeasured: true,
         metricsGeneration: generation, providerGeneration: providerGeneration,
-        codeHighlightGeneration: lineHighlightGeneration, edges: edges)
+        codeHighlightGeneration: lineHighlightGeneration, edges: edges,
+        isBlankLineCompact: isBlankLineCompact, codeFencePresentation: codeFencePresentation)
     }
     setIndexHeight(position, built.height)
     return built
@@ -683,9 +876,24 @@ public final class NoteLayout {
   }
 
   public func isHeadingCollapsed(at index: Int, in document: NoteDocument) -> Bool {
-    let bodyIDs = headingBodyParagraphIDs(forHeadingAt: index, in: document)
-    guard !bodyIDs.isEmpty else { return false }
-    return bodyIDs.allSatisfy { collapsedParagraphIDs.contains($0) }
+    guard !collapsedParagraphIDs.isEmpty else { return false }
+    let paragraphs = document.paragraphs
+    guard index >= 0, index < paragraphs.count,
+      case .heading(let level) = paragraphs[index].content.block.kind
+    else { return false }
+    var cursor = index + 1
+    var hasBody = false
+    while cursor < paragraphs.count {
+      if case .heading(let nextLevel) = paragraphs[cursor].content.block.kind,
+        nextLevel <= level
+      {
+        break
+      }
+      hasBody = true
+      guard collapsedParagraphIDs.contains(paragraphs[cursor].id) else { return false }
+      cursor += 1
+    }
+    return hasBody
   }
 
   public func calloutBodyParagraphIDs(forHeaderAt index: Int, in document: NoteDocument) -> [Int] {
@@ -1279,31 +1487,26 @@ public final class NoteLayout {
   public func headingFoldRect(forParagraph index: Int) -> CGRect? {
     guard let model, index >= 0, index < count, index < model.document.count,
       !isCollapsedPosition(index),
-      !headingBodyParagraphIDs(forHeadingAt: index, in: model.document).isEmpty
+      hasHeadingBody(at: index, in: model.document)
     else { return nil }
-    let paragraphLayout = layout(index)
-    guard let firstLine = paragraphLayout.lines.first else { return nil }
-    let controlSize = Self.headingFoldControlSize
-    let x: CGFloat
-    if padding >= controlSize + Self.headingFoldControlGap {
-      x = padding - controlSize - Self.headingFoldControlGap
-    } else {
-      let lineWidth =
-        firstLine.line.map { CGFloat(CTLineGetTypographicBounds($0, nil, nil, nil)) } ?? 0
-      let textEndX = padding + paragraphLayout.inset + firstLine.x + lineWidth
-      let maxX = max(0, width - controlSize)
-      x = min(textEndX + Self.headingFoldTrailingGap, maxX)
+    let isCollapsed = isHeadingCollapsed(at: index, in: model.document)
+    switch headingFoldControlVisibility {
+    case .always:
+      break
+    case .onHoverOrCollapsed:
+      guard isCollapsed || hoveredHeadingParagraphID == model.document.paragraphs[index].id else {
+        return nil
+      }
+    case .hidden:
+      return nil
     }
-    let lineTop = top(of: index) + firstLine.top
-    let y = lineTop + round((firstLine.height - controlSize) / 2)
-    return CGRect(x: x, y: y, width: controlSize, height: controlSize)
+    return rawHeadingFoldRect(forParagraph: index)
   }
 
   public func headingCollapsedIndicatorRect(forParagraph index: Int) -> CGRect? {
     guard let model, index >= 0, index < count, index < model.document.count,
       !isCollapsedPosition(index),
-      isHeadingCollapsed(at: index, in: model.document),
-      let foldRect = headingFoldRect(forParagraph: index)
+      isHeadingCollapsed(at: index, in: model.document)
     else { return nil }
     let paragraphLayout = layout(index)
     guard let lastLine = paragraphLayout.lines.last else { return nil }
@@ -1313,7 +1516,9 @@ public final class NoteLayout {
     let pillWidth = Self.headingCollapsedPillWidth
     let pillHeight = min(16, max(12, round(lastLine.height * 0.65)))
     let rawX: CGFloat
-    if paragraphLayout.lines.count == 1, foldRect.minX >= textEndX {
+    if let foldRect = headingFoldRect(forParagraph: index),
+      paragraphLayout.lines.count == 1, foldRect.minX >= textEndX
+    {
       rawX = foldRect.maxX + 4
     } else {
       rawX = textEndX + Self.headingFoldTrailingGap
@@ -1341,8 +1546,27 @@ public final class NoteLayout {
       if let rect = headingFoldRect(forParagraph: position), rect.contains(point) {
         return position
       }
+      if let indicatorRect = headingCollapsedIndicatorRect(forParagraph: position),
+        indicatorRect.contains(point)
+      {
+        return position
+      }
     }
     return nil
+  }
+
+  public func foldableHeadingParagraphID(at point: CGPoint) -> Int? {
+    guard let model, count > 0 else { return nil }
+    let position = paragraphIndex(atY: point.y)
+    guard position >= 0, position < model.document.count,
+      !isCollapsedPosition(position),
+      hasHeadingBody(at: position, in: model.document)
+    else { return nil }
+    let lineTop = top(of: position)
+    let lineBottom =
+      lineTop + (position < index.heights.count ? index.heights[position] : 0)
+    guard point.y >= lineTop - 4, point.y <= lineBottom + 4 else { return nil }
+    return model.document.paragraphs[position].id
   }
 
   public func checkboxRects(in rect: CGRect) -> [CGRect] {
@@ -1442,10 +1666,31 @@ public final class NoteLayout {
     return attachmentProvider.cachedDescriptor(for: reference, maxWidth: available).kind == .image
   }
 
+  private func rawHeadingFoldRect(forParagraph index: Int) -> CGRect? {
+    let paragraphLayout = layout(index)
+    guard let firstLine = paragraphLayout.lines.first else { return nil }
+    let controlSize = Self.headingFoldControlSize
+    let x: CGFloat
+    if padding >= controlSize + Self.headingFoldControlGap {
+      x = padding - controlSize - Self.headingFoldControlGap
+    } else {
+      let lineWidth =
+        firstLine.line.map { CGFloat(CTLineGetTypographicBounds($0, nil, nil, nil)) } ?? 0
+      let textEndX = padding + paragraphLayout.inset + firstLine.x + lineWidth
+      let maxX = max(0, width - controlSize)
+      x = min(textEndX + Self.headingFoldTrailingGap, maxX)
+    }
+    let lineTop = top(of: index) + firstLine.top
+    let y = lineTop + round((firstLine.height - controlSize) / 2)
+    return CGRect(x: x, y: y, width: controlSize, height: controlSize)
+  }
+
   private func drawHeadingFoldDecorations(forParagraph position: Int, in context: CGContext) {
-    guard let model, let foldRect = headingFoldRect(forParagraph: position) else { return }
+    guard let model else { return }
     let isCollapsed = isHeadingCollapsed(at: position, in: model.document)
-    drawHeadingChevron(in: context, rect: foldRect, isCollapsed: isCollapsed)
+    if let foldRect = headingFoldRect(forParagraph: position) {
+      drawHeadingChevron(in: context, rect: foldRect, isCollapsed: isCollapsed)
+    }
     if isCollapsed, let indicatorRect = headingCollapsedIndicatorRect(forParagraph: position) {
       drawHeadingCollapsedIndicator(in: context, rect: indicatorRect)
     }
@@ -1517,10 +1762,15 @@ public final class NoteLayout {
     let generation = metricsGenerations[paragraph.id] ?? 0
     let edges = position < blockEdges.count ? blockEdges[position] : []
     let expectedHighlightGeneration = expectedCodeHighlightGeneration(for: paragraph)
+    let expectedBlankCompact = model.map { isBlankLineCompact(at: position, in: $0) } ?? false
+    let expectedFencePresentation =
+      model.map { codeFencePresentation(at: position, in: $0) } ?? .raw
     return stamp.isMeasured && stamp.version == paragraph.version && stamp.width == width
       && stamp.theme == theme.identifier && stamp.metricsGeneration == generation
       && stamp.providerGeneration == providerGeneration
       && stamp.codeHighlightGeneration == expectedHighlightGeneration && stamp.edges == edges
+      && stamp.isBlankLineCompact == expectedBlankCompact
+      && stamp.codeFencePresentation == expectedFencePresentation
   }
 
   private func height(of paragraph: Paragraph) -> CGFloat {
@@ -1529,19 +1779,29 @@ public final class NoteLayout {
     let generation = metricsGenerations[paragraph.id] ?? 0
     let edges = paragraph.position < blockEdges.count ? blockEdges[paragraph.position] : []
     let expectedHighlightGeneration = expectedCodeHighlightGeneration(for: paragraph)
+    let isCompactBlank = model.map { isBlankLineCompact(at: paragraph.position, in: $0) } ?? false
+    let fencePresentation =
+      model.map { codeFencePresentation(at: paragraph.position, in: $0) } ?? .raw
     if stamp.version == paragraph.version, stamp.width == width, stamp.theme == theme.identifier,
       stamp.metricsGeneration == generation, stamp.providerGeneration == providerGeneration,
       stamp.codeHighlightGeneration == expectedHighlightGeneration,
-      stamp.edges == edges
+      stamp.edges == edges,
+      stamp.isBlankLineCompact == isCompactBlank,
+      stamp.codeFencePresentation == fencePresentation
     {
       return paragraph.height
     }
-    let estimate = estimatedHeight(paragraph.content, edges: edges)
+    let estimate = estimatedHeight(
+      paragraph.content,
+      edges: edges,
+      isBlankLineCompact: isCompactBlank,
+      codeFencePresentation: fencePresentation)
     paragraph.height = estimate
     paragraph.heightStamp = HeightStamp(
       version: paragraph.version, width: width, theme: theme.identifier, isMeasured: false,
       metricsGeneration: generation, providerGeneration: providerGeneration,
-      codeHighlightGeneration: expectedHighlightGeneration, edges: edges)
+      codeHighlightGeneration: expectedHighlightGeneration, edges: edges,
+      isBlankLineCompact: isCompactBlank, codeFencePresentation: fencePresentation)
     return estimate
   }
 
@@ -1667,10 +1927,20 @@ public final class NoteLayout {
     codeLanguages = [String](repeating: "", count: paragraphs.count)
     codeBlockRegions = []
     codeBlockIndices = [Int?](repeating: nil, count: paragraphs.count)
+    codeFenceBlockRanges = [:]
+    codeFenceRanges = []
+    openingFencePositions = []
     var currentAlert: AlertKind?
     var currentAlertQuote = 0
-    var currentCode: (opener: LineContent, language: String)?
+    var currentCode: (opener: LineContent, language: String, startPosition: Int)?
     var openCodeBlock: OpenCodeBlock?
+    func closePendingFence(endingAt endPosition: Int) {
+      guard let open = currentCode else { return }
+      let range = open.startPosition...max(open.startPosition, endPosition)
+      codeFenceBlockRanges[open.startPosition] = range
+      codeFenceRanges.append(range)
+      currentCode = nil
+    }
     func flushCodeBlock(endingAt end: Int) {
       guard let open = openCodeBlock, open.start < end else {
         openCodeBlock = nil
@@ -1690,7 +1960,7 @@ public final class NoteLayout {
       let block = content.block
       if let opener = currentCode?.opener, StructureRules.leavesContainer(content, openedBy: opener)
       {
-        currentCode = nil
+        closePendingFence(endingAt: position - 1)
       }
       let previous = position > 0 ? paragraphs[position - 1].content.block : nil
       let next = position + 1 < paragraphs.count ? paragraphs[position + 1].content.block : nil
@@ -1713,11 +1983,16 @@ public final class NoteLayout {
       switch block.kind {
       case .fence:
         flushCodeBlock(endingAt: position)
-        if currentCode != nil {
+        if let open = currentCode {
+          let range = open.startPosition...position
+          codeFenceBlockRanges[open.startPosition] = range
+          codeFenceBlockRanges[position] = range
+          codeFenceRanges.append(range)
           currentCode = nil
         } else {
           let token = content.string.split(whereSeparator: { $0 == " " || $0 == "\t" }).first
-          currentCode = (content, token.map(String.init) ?? "")
+          openingFencePositions.insert(position)
+          currentCode = (content, token.map(String.init) ?? "", position)
         }
       case .code:
         let language = currentCode?.language ?? ""
@@ -1741,7 +2016,7 @@ public final class NoteLayout {
         }
       default:
         flushCodeBlock(endingAt: position)
-        currentCode = nil
+        closePendingFence(endingAt: position - 1)
       }
       if case .alert(let kind) = block.kind {
         currentAlert = kind
@@ -1760,6 +2035,7 @@ public final class NoteLayout {
       lists.append(content, at: position)
     }
     flushCodeBlock(endingAt: paragraphs.count)
+    closePendingFence(endingAt: paragraphs.count - 1)
     if !codeHighlightCache.isEmpty {
       let activeIDs = Set(codeBlockRegions.lazy.map(\.id))
       codeHighlightCache = codeHighlightCache.filter { activeIDs.contains($0.key) }
@@ -2006,6 +2282,120 @@ public final class NoteLayout {
       explicitColumnWidths: hasExplicit ? explicitWidths : [])
     if model.marked == nil { tableMemo[headerID] = geometry }
     return geometry
+  }
+
+  private func activeFocusParagraphRange(in model: EditorModel) -> ClosedRange<Int>? {
+    let count = model.document.count
+    guard count > 0 else { return nil }
+    var lower = min(max(0, model.caret.paragraph), count - 1)
+    var upper = lower
+    if let selection = model.selection {
+      lower = min(lower, max(0, selection.start.paragraph))
+      upper = max(upper, min(count - 1, selection.end.paragraph))
+    }
+    if let marked = model.marked {
+      lower = min(lower, max(0, marked.paragraph))
+      let markedUpper = marked.replacedEnd?.paragraph ?? marked.paragraph
+      upper = max(upper, min(count - 1, markedUpper))
+    }
+    return lower...max(lower, upper)
+  }
+
+  private func isBlankLineCompact(at position: Int, in model: EditorModel) -> Bool {
+    guard position >= 0, position < model.document.count else { return false }
+    let paragraph = model.document.paragraphs[position]
+    let block = paragraph.content.block
+    guard block.kind == .paragraph, block.quote == 0, !block.isListContinuation,
+      paragraph.content.isEmpty
+    else { return false }
+    if position < displayMathRoles.count, displayMathRoles[position] != nil {
+      return false
+    }
+    if model.marked?.paragraph == position {
+      return false
+    }
+    switch theme.blankLineDisplayMode {
+    case .fullLine:
+      return false
+    case .fixed:
+      return true
+    case .compactBetweenBlocks:
+      guard let focus = activeFocusParagraphRange(in: model) else { return true }
+      return !focus.contains(position)
+    }
+  }
+
+  private func codeFencePresentation(
+    at position: Int, in model: EditorModel
+  ) -> ParagraphLayout.CodeFencePresentation {
+    guard codeFenceDisplayMode == .hideWhenInactive,
+      position >= 0, position < model.document.count
+    else { return .raw }
+    let paragraph = model.document.paragraphs[position]
+    guard paragraph.content.block.kind.isFence else { return .raw }
+    if let range = codeFenceBlockRanges[position],
+      let focus = activeFocusParagraphRange(in: model),
+      range.overlaps(focus)
+    {
+      return .raw
+    }
+    if openingFencePositions.contains(position),
+      !paragraph.content.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return .languageLabel
+    }
+    return .hidden
+  }
+
+  private func hasHeadingBody(at index: Int, in document: NoteDocument) -> Bool {
+    let paragraphs = document.paragraphs
+    guard index >= 0, index + 1 < paragraphs.count,
+      case .heading(let level) = paragraphs[index].content.block.kind
+    else { return false }
+    if case .heading(let nextLevel) = paragraphs[index + 1].content.block.kind,
+      nextLevel <= level
+    {
+      return false
+    }
+    return true
+  }
+
+  private func codeFenceRangeIndices(overlapping range: ClosedRange<Int>) -> Range<Int> {
+    guard !codeFenceRanges.isEmpty else { return 0..<0 }
+    var low = 0
+    var high = codeFenceRanges.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      if codeFenceRanges[mid].upperBound < range.lowerBound {
+        low = mid + 1
+      } else {
+        high = mid
+      }
+    }
+    let start = low
+    var end = start
+    while end < codeFenceRanges.count, codeFenceRanges[end].lowerBound <= range.upperBound {
+      end += 1
+    }
+    return start..<end
+  }
+
+  private static func symmetricDifferenceRanges(
+    _ lhs: ClosedRange<Int>, _ rhs: ClosedRange<Int>
+  ) -> [ClosedRange<Int>] {
+    guard lhs.overlaps(rhs) else { return [lhs, rhs] }
+    var result: [ClosedRange<Int>] = []
+    if lhs.lowerBound < rhs.lowerBound {
+      result.append(lhs.lowerBound...(rhs.lowerBound - 1))
+    } else if rhs.lowerBound < lhs.lowerBound {
+      result.append(rhs.lowerBound...(lhs.lowerBound - 1))
+    }
+    if lhs.upperBound > rhs.upperBound {
+      result.append((rhs.upperBound + 1)...lhs.upperBound)
+    } else if rhs.upperBound > lhs.upperBound {
+      result.append((lhs.upperBound + 1)...rhs.upperBound)
+    }
+    return result
   }
 
   private func setIndexHeight(_ position: Int, _ height: CGFloat) {

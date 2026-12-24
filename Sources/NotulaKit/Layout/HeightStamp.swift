@@ -11,4 +11,6 @@ struct HeightStamp: Equatable {
   var providerGeneration = 0
   var codeHighlightGeneration = 0
   var edges: BlockEdges = []
+  var isBlankLineCompact = false
+  var codeFencePresentation: ParagraphLayout.CodeFencePresentation = .raw
 }
