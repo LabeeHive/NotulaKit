@@ -145,15 +145,20 @@ struct NotulaMarkdownEditorDisplayOptionsTests {
 
       // Act
       let rectBeforeHover = textView.layout.headingFoldRect(forParagraph: 0)
+      let trackingCountInHoverMode = textView.trackingAreas.count
       sendMouseEvent(.mouseMoved, at: headingPoint, in: textView, window: window)
       let rectDuringHover = textView.layout.headingFoldRect(forParagraph: 0)
       sendMouseEvent(.mouseExited, at: CGPoint(x: -10, y: -10), in: textView, window: window)
       let rectAfterExit = textView.layout.headingFoldRect(forParagraph: 0)
+      textView.headingFoldControlVisibility = .always
+      let trackingCountInAlwaysMode = textView.trackingAreas.count
 
       // Assert
       #expect(rectBeforeHover == nil)
+      #expect(trackingCountInHoverMode > 0)
       #expect(rectDuringHover != nil)
       #expect(rectAfterExit == nil)
+      #expect(trackingCountInAlwaysMode == 0)
     }
 
     @Test func appKitHost_SelectionChange_SyncsCompactBlankLinesAndHiddenCodeFences() {
@@ -168,25 +173,78 @@ struct NotulaMarkdownEditorDisplayOptionsTests {
       textView.selectionChanged()
 
       // Act
-      let blankHeightWhenUnfocused = textView.layout.layout(1).height
-      let closeFenceWhenUnfocused = textView.layout.layout(4).height
+      let blankSpanWhenUnfocused = textView.layout.top(of: 2) - textView.layout.top(of: 1)
+      let closeFenceSpanWhenUnfocused = textView.layout.top(of: 5) - textView.layout.top(of: 4)
+      let genBeforeFocusBlank = textView.layout.appearanceGeneration
+      let totalHeightWhenUnfocused = textView.layout.totalHeight
 
       textView.model.setCaret(TextPosition(paragraph: 1, offset: 0))
       textView.selectionChanged()
-      let blankHeightWhenFocused = textView.layout.layout(1).height
+      let blankSpanWhenFocused = textView.layout.top(of: 2) - textView.layout.top(of: 1)
+      let genAfterFocusBlank = textView.layout.appearanceGeneration
+      let totalHeightWhenFocusedBlank = textView.layout.totalHeight
 
       textView.model.setCaret(TextPosition(paragraph: 3, offset: 0))
       textView.selectionChanged()
-      let closeFenceWhenFocused = textView.layout.layout(4).height
-      let blankHeightAfterLeaving = textView.layout.layout(1).height
+      let closeFenceSpanWhenFocused = textView.layout.top(of: 5) - textView.layout.top(of: 4)
+      let blankSpanAfterLeaving = textView.layout.top(of: 2) - textView.layout.top(of: 1)
 
       // Assert
-      #expect(blankHeightWhenUnfocused == 8)
-      #expect(closeFenceWhenUnfocused == 6)
-      #expect(blankHeightWhenFocused > 12)
-      #expect(closeFenceWhenFocused > 6)
-      #expect(blankHeightAfterLeaving == 8)
+      #expect(blankSpanWhenUnfocused == 8)
+      #expect(closeFenceSpanWhenUnfocused == 6)
+      #expect(genAfterFocusBlank > genBeforeFocusBlank)
+      #expect(totalHeightWhenFocusedBlank > totalHeightWhenUnfocused)
+      #expect(blankSpanWhenFocused > 12)
+      #expect(closeFenceSpanWhenFocused > 6)
+      #expect(blankSpanAfterLeaving == 8)
       #expect(textView.model.document.exportMarkdown() == source)
+    }
+
+    @Test func appKitHost_ThemeChangeAndHoverReset_InvalidatesAccessibilityCacheAndClearsHover()
+      throws
+    {
+      // Arrange
+      let source = "# Heading Title With Enough Words To Wrap At Larger Font Sizes\n\nBody text"
+      let (window, textView) = makeMountedTextView(markdown: source)
+      defer { window.orderOut(nil) }
+      textView.headingFoldControlVisibility = .onHoverOrCollapsed
+      let headingCaret = textView.layout.caretRect(TextPosition(paragraph: 0, offset: 0))
+      let headingPoint = CGPoint(x: headingCaret.minX + 10, y: headingCaret.midY)
+      let bodyLinearStart = textView.model.linearStart(of: 2)
+
+      // Act
+      let initialBodyLineNumber = textView.accessibilityLine(for: bodyLinearStart)
+      let initialAttributed = try #require(
+        textView.accessibilityAttributedString(for: NSRange(location: 0, length: 7)))
+      let initialFontDict = try #require(
+        initialAttributed.attribute(.accessibilityFont, at: 0, effectiveRange: nil)
+          as? [NSAccessibility.FontAttributeKey: Any])
+      let initialFontSize = try #require(initialFontDict[.fontSize] as? CGFloat)
+      let initialGeneration = textView.layout.appearanceGeneration
+
+      textView.customTheme = NoteTheme.standard(dark: false, bodySize: 15).with(
+        headingStyles: [1: HeadingStyle(points: 42, weight: .light)])
+      let updatedGeneration = textView.layout.appearanceGeneration
+      let updatedBodyLineNumber = textView.accessibilityLine(for: bodyLinearStart)
+      let updatedAttributed = try #require(
+        textView.accessibilityAttributedString(for: NSRange(location: 0, length: 7)))
+      let updatedFontDict = try #require(
+        updatedAttributed.attribute(.accessibilityFont, at: 0, effectiveRange: nil)
+          as? [NSAccessibility.FontAttributeKey: Any])
+      let updatedFontSize = try #require(updatedFontDict[.fontSize] as? CGFloat)
+
+      sendMouseEvent(.mouseMoved, at: headingPoint, in: textView, window: window)
+      let hoveredBeforeSwitch = textView.layout.hoveredHeadingParagraphID
+      textView.headingFoldControlVisibility = .always
+      let hoveredAfterSwitch = textView.layout.hoveredHeadingParagraphID
+
+      // Assert
+      #expect(updatedGeneration > initialGeneration)
+      #expect(updatedBodyLineNumber > initialBodyLineNumber)
+      #expect(updatedFontSize == 42)
+      #expect(initialFontSize != updatedFontSize)
+      #expect(hoveredBeforeSwitch == 0)
+      #expect(hoveredAfterSwitch == nil)
     }
 
     // MARK: - Private methods

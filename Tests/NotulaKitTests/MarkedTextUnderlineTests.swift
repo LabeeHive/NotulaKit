@@ -87,27 +87,26 @@ struct MarkedTextUnderlineTests {
     #expect(ctUnderlineAttribute == nil)
   }
 
-  @Test func markedUnderline_OffscreenRender_DrawsWithoutError() throws {
+  @Test func markedUnderline_OffscreenRender_DrawsVisibleUnderlinePixels() throws {
     // Arrange
     let theme = NoteTheme.standard(dark: false, bodySize: 15)
-    let model = EditorModel(markdown: "メモ")
-    model.setCaret(TextPosition(paragraph: 0, offset: 2))
-    model.setMarked("にゅうr", selected: 0..<3)
-    let layout = NoteLayout(width: 320, theme: theme)
-    layout.update(model)
-    let context = try #require(
-      CGContext(
-        data: nil, width: 320, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    let plainModel = EditorModel(markdown: "メモ")
+    let markedModel = EditorModel(markdown: "メモ")
+    markedModel.setCaret(TextPosition(paragraph: 0, offset: 2))
+    markedModel.setMarked("にゅうr", selected: 0..<3)
+    let plainLayout = NoteLayout(width: 320, theme: theme)
+    plainLayout.update(plainModel)
+    let markedLayout = NoteLayout(width: 320, theme: theme)
+    markedLayout.update(markedModel)
 
     // Act
-    layout.draw(in: context, rect: CGRect(x: 0, y: 0, width: 320, height: 80))
-    let image = context.makeImage()
+    let plainBytes = try renderRGBA(layout: plainLayout, width: 320, height: 80)
+    let markedBytes = try renderRGBA(layout: markedLayout, width: 320, height: 80)
+    let markedSegments = markedLayout.layout(0).markedUnderlineSegments()
 
     // Assert
-    #expect(image != nil)
-    #expect(layout.layout(0).markedUnderlineSegments().count == 2)
+    #expect(markedSegments.count == 2)
+    #expect(plainBytes != markedBytes)
   }
 
   @Test func markedUnderline_WrappedLinesTableCellsAndRTL_MaintainsConsistentUnderlines() throws {
@@ -158,5 +157,43 @@ struct MarkedTextUnderlineTests {
     #expect(abs(tableSegments[0].rect.midY - tableSegments[1].rect.midY) < 0.001)
     #expect(!rtlSegments.isEmpty)
     #expect(rtlSegments.allSatisfy { $0.rect.width > 0 && $0.rect.height > 0 })
+  }
+
+  @Test func markedUnderline_TableCellWithHTMLBreak_MapsNonIdentityOffsetsSafely() {
+    // Arrange
+    let theme = NoteTheme.standard(dark: false, bodySize: 15)
+    let model = EditorModel(markdown: "| Col1 | Col2 |\n| --- | --- |\n| line1<br>line2 | B |")
+    let secondPartOffset = model.document.paragraphs[2].content.string.utf16.count - 2
+    model.setCaret(TextPosition(paragraph: 2, offset: secondPartOffset))
+    model.setMarked("変換", selected: 0..<2)
+    let layout = NoteLayout(width: 300, theme: theme)
+    layout.update(model)
+
+    // Act
+    let segments = layout.layout(2).markedUnderlineSegments()
+
+    // Assert
+    #expect(segments.count == 1)
+    #expect(segments[0].isSelected)
+    #expect(segments[0].rect.width > 0 && segments[0].rect.height > 0)
+  }
+
+  // MARK: - Private methods
+
+  private func renderRGBA(layout: NoteLayout, width: Int, height: Int) throws -> [UInt8] {
+    var buffer = [UInt8](repeating: 0, count: width * height * 4)
+    let context = try #require(
+      buffer.withUnsafeMutableBytes { raw in
+        CGContext(
+          data: raw.baseAddress,
+          width: width,
+          height: height,
+          bitsPerComponent: 8,
+          bytesPerRow: width * 4,
+          space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      })
+    layout.draw(in: context, rect: CGRect(x: 0, y: 0, width: width, height: height))
+    return buffer
   }
 }
